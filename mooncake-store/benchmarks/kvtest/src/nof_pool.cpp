@@ -116,6 +116,23 @@ bool EnsureNofWholePoolRegistered(
 #endif
 }
 
+bool EnsureNofClientBufferPoolRegistered(RealClient &client,
+                                         std::string *error) {
+#if defined(USE_NOF_URMA)
+    const auto &pool = client.client_buffer_allocator_;
+    if (!pool || !pool->getBase() || pool->size() == 0) {
+        *error = "NoF reader requires a nonempty client buffer pool";
+        return false;
+    }
+    return EnsureNofWholePoolRegistered(
+        client, {{pool->getBase(), pool->size()}}, error);
+#else
+    (void)client;
+    *error = "NoF whole-pool registration requested without USE_NOF_URMA";
+    return false;
+#endif
+}
+
 void ReleaseNofPoolTokens() {
 #if defined(USE_NOF_URMA)
     std::lock_guard<std::mutex> lock(NofPoolMutex());

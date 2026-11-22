@@ -28,12 +28,21 @@ class NofPoolTests(unittest.TestCase):
             (work / "real_client.h").write_text(r'''
 #pragma once
 #include <optional>
+#include <memory>
 #include <string>
 #include <vector>
 namespace mooncake {
 struct NoFSegment { std::string name, te_endpoint; };
+class ClientBufferAllocator {
+ public:
+    void* base = nullptr;
+    size_t length = 0;
+    void* getBase() const { return base; }
+    size_t size() const { return length; }
+};
 class RealClient {
  public:
+    std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
     std::optional<std::vector<NoFSegment>> segments;
     unsigned queries = 0;
     auto GetAllNoFSegments() { ++queries; return segments; }
@@ -109,7 +118,21 @@ int main() {
     ReleaseNofPoolTokens();
     ReleaseNofPoolTokens();
     assert(live == 0);
+    // Pure reader: register the same pool that get_buffer suballocates from.
+    assert(!EnsureNofClientBufferPoolRegistered(client, &error));
+    client.client_buffer_allocator_ = std::make_shared<ClientBufferAllocator>();
+    assert(!EnsureNofClientBufferPoolRegistered(client, &error));
+    client.client_buffer_allocator_->base = first;
+    client.client_buffer_allocator_->length = sizeof(first);
+    const unsigned before_reader = registrations;
+    assert(EnsureNofClientBufferPoolRegistered(client, &error));
+    assert(registrations == before_reader + 1 && live == 1);
+    assert(EnsureNofClientBufferPoolRegistered(client, &error));
+    assert(registrations == before_reader + 1 && live == 1);
+    ReleaseNofPoolTokens();
+    assert(live == 0);
 #else
+    assert(!EnsureNofClientBufferPoolRegistered(client, &error));
     assert(!EnsureNofWholePoolRegistered(client, buffers, &error));
     assert(client.queries == 0 && live == 0);
     assert(error.find("without USE_NOF_URMA") != std::string::npos);

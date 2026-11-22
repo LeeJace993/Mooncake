@@ -623,34 +623,27 @@ int main(int argc, char **argv) {
         }
     }
 
-    // NoF whole-pool registration (vsegment --vsegment_required_medium=nof
-    // deployments, opt-in via store.whole_pool_register /
-    // MC_NOF_WHOLE_POOL_REGISTER). Writer buffers are the source blocks SPDK
-    // URMA DMA reads from; registering them up front keeps the URMA
-    // registration cache flat and moves the per-qpair first-touch cost out
-    // of the measured window (exp5_wholepool_verify: wait P50 301ms -> 583us).
-    // Reader reads land in the client buffer pool, which is SPDK DMA managed
-    // under USE_NOF builds, so no kvtest-owned registration is needed there.
+    // Register writer sources and the client's get_buffer destination pool.
+    // DMA-managed memory still needs URMA registration; without a persistent
+    // region, readers exhaust the fixed per-qpair registration cache.
     if (config.store.whole_pool_register) {
-        std::vector<std::pair<void *, size_t>> nof_buffers;
-        if (writer) nof_buffers = writer->NoFBuffers();
-        if (!nof_buffers.empty()) {
-            std::string nof_error;
-            if (!EnsureNofWholePoolRegistered(*client, nof_buffers,
-                                              &nof_error)) {
-                LOG(ERROR) << "NoF whole-pool registration failed: "
-                           << nof_error;
-                ReleaseNofPoolTokens();
-                metrics.Stop();
-                client->tearDownAll();
-                google::ShutdownGoogleLogging();
-                return 1;
-            }
-        } else {
-            LOG(INFO) << "NoF whole-pool registration enabled but no "
-                         "kvtest-owned buffers for role=" << config.role
-                      << "; reader reads land in the client buffer pool, "
-                         "which is SPDK DMA managed under USE_NOF builds";
+        std::string nof_error;
+        bool registered = true;
+        if (writer) {
+            registered = EnsureNofWholePoolRegistered(
+                *client, writer->NoFBuffers(), &nof_error);
+        }
+        if (registered && (config.role == "reader" || config.role == "dual")) {
+            registered =
+                EnsureNofClientBufferPoolRegistered(*client, &nof_error);
+        }
+        if (!registered) {
+            LOG(ERROR) << "NoF whole-pool registration failed: " << nof_error;
+            ReleaseNofPoolTokens();
+            metrics.Stop();
+            client->tearDownAll();
+            google::ShutdownGoogleLogging();
+            return 1;
         }
     }
 
@@ -830,15 +823,15 @@ int main(int argc, char **argv) {
     LOG(INFO) << "mooncake_kvtest shutdown: draining workload";
     metrics.Freeze();
     if (writer) writer->RequestStop();
-    // Release NoF whole-pool registration tokens before the registered
-    // buffers are freed (nof_memory_pool.h ownership contract).
-    ReleaseNofPoolTokens();
     // Join outbound RPC tasks before destroying the client pools or stopping
     // this process's RPC server. This also preserves self-notify in dual mode.
     if (writer) writer->Stop();
     notify_rpc_server.Stop();
     dispatcher.StopNow();
     dispatcher.Stop();
+    // Readers and writers have drained their I/O. Release registrations while
+    // their buffers and the client's SPDK contexts are still alive.
+    ReleaseNofPoolTokens();
     // Persist the final artifacts before stopping the HTTP listener.  Even if
     // listener teardown regresses, the harness can still recover a complete
     // summary instead of reporting a misleading pre-summary crash.
