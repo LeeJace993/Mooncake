@@ -3147,6 +3147,10 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
 
     // Record transfer latency
     PutStartResult& upsert_start = start_result.value();
+    ReplicaTransferSummary transfer_summary;
+    for (const auto& replica : upsert_start.replicas) {
+        transfer_summary.RecordAllocatedReplica(replica);
+    }
     auto t0 = std::chrono::steady_clock::now();
 
     // Handle disk replicas first
@@ -3169,26 +3173,34 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     const auto* upsert_layouts = upsert_start.vsegment_layouts.has_value()
                                      ? &*upsert_start.vsegment_layouts
                                      : nullptr;
-    // Transfer to memory-class replicas (direct memory or vsegment).
+    // Transfer every data-bearing replica: memory, NoF and vsegment.
+    // NoF must be included here. Skipping it leaves the NoF replica in
+    // PROCESSING; UpsertEnd would still return OK (for MEMORY), but readers
+    // would get REPLICA_IS_NOT_READY for every key.
     for (const auto& replica : upsert_start.replicas) {
-        if (replica.is_memory_replica() || replica.is_vsegment_replica()) {
+        if (replica.is_memory_replica() || replica.is_nof_replica() ||
+            replica.is_vsegment_replica()) {
+            const auto replica_type = replica.is_memory_replica()
+                                          ? ReplicaType::MEMORY
+                                      : replica.is_vsegment_replica()
+                                          ? ReplicaType::MEMORY
+                                          : ReplicaType::NOF_SSD;
             ErrorCode transfer_err = TransferWrite(
                 replica, slices, &failed_endpoints, upsert_layouts);
             if (transfer_err != ErrorCode::OK) {
+                transfer_summary.RecordFailure(replica_type, transfer_err);
                 if (replica.is_memory_replica()) {
                     failed_endpoints.insert(replica.get_memory_descriptor()
-                                                .buffer_descriptor.transport_endpoint_);
+                                                .buffer_descriptor
+                                                .transport_endpoint_);
+                } else if (replica.is_nof_replica()) {
+                    failed_endpoints.insert(replica.get_nof_descriptor()
+                                                .buffer_descriptor
+                                                .transport_endpoint_);
                 }
-                auto revoke_result = master_client_.UpsertRevoke(
-                    key, ReplicaType::MEMORY, upsert_start.operation_id);
-                if (!revoke_result) {
-                    LOG(ERROR) << "Failed to revoke upsert operation";
-                    ReportFailedEndpointsToMasters(failed_endpoints);
-                    return tl::unexpected(revoke_result.error());
-                }
-                ReportFailedEndpointsToMasters(failed_endpoints);
-                return tl::unexpected(transfer_err);
+                continue;
             }
+            transfer_summary.RecordSuccess(replica_type);
         }
     }
 
@@ -3200,15 +3212,34 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
     if (breakdown_log) transfer_end = std::chrono::steady_clock::now();
 
-    // End upsert operation
-    auto end_result = master_client_.UpsertEnd(ObjectMeta{key, object_checksum},
-                                               ReplicaType::MEMORY,
-                                               upsert_start.operation_id);
+    // 方案二被动层：上报坏端点（不改变写语义）。
+    ReportFailedEndpointsToMasters(failed_endpoints);
+
+    // Finalize with the replica types that actually succeeded. Hard-coding
+    // MEMORY would leave NoF replicas PROCESSING forever.
+    const auto finalize_decision =
+        DetermineFinalizeDecision(client_cfg, transfer_summary);
+    if (finalize_decision.end_type.has_value()) {
+        auto end_result = master_client_.UpsertEnd(
+            ObjectMeta{key, object_checksum}, *finalize_decision.end_type,
+            upsert_start.operation_id);
+        if (!end_result) {
+            ErrorCode err = end_result.error();
+            LOG(ERROR) << "Failed to end upsert operation: " << err;
+            return tl::unexpected(err);
+        }
+    }
+    if (finalize_decision.revoke_type.has_value()) {
+        auto revoke_result = master_client_.UpsertRevoke(
+            key, *finalize_decision.revoke_type, upsert_start.operation_id);
+        if (!revoke_result) {
+            LOG(ERROR) << "Failed to revoke upsert operation";
+            return tl::unexpected(revoke_result.error());
+        }
+    }
     if (breakdown_log) finalize_end = std::chrono::steady_clock::now();
-    if (!end_result) {
-        ErrorCode err = end_result.error();
-        LOG(ERROR) << "Failed to end upsert operation: " << err;
-        return tl::unexpected(err);
+    if (!finalize_decision.success) {
+        return tl::unexpected(finalize_decision.error);
     }
 
     // Success-side invalidation: a concurrent read between the pre-upsert
