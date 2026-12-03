@@ -283,6 +283,18 @@ ErrorCode VSegmentService::ReconcilePartitionRoute(
                         std::move(committer), recovered, detail, batch);
 }
 
+std::vector<VSegmentView> VSegmentService::ActiveViews() {
+    std::vector<std::shared_ptr<VSegmentManager>> managers;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& [id, manager] : partitions_)
+            managers.push_back(manager);
+    }
+    std::vector<VSegmentView> views;
+    for (const auto& manager : managers) manager->AppendActiveViews(views);
+    return views;
+}
+
 std::vector<PartitionVSegmentSnapshot>
 VSegmentService::SnapshotAllPartitions() {
     std::vector<std::shared_ptr<VSegmentManager>> managers;

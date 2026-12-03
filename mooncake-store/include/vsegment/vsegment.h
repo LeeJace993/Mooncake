@@ -180,6 +180,8 @@ class PartitionQuotaAllocator {
                       std::string* detail = nullptr);
     ErrorCode Release(const VSegmentView& view);
 
+    // Maximum logical bytes that can be striped over the current free ranges.
+    uint64_t FormableFreeBytes(const VSegmentProfile& profile) const;
     uint64_t FreeBytes(const std::string& segment_id) const;
     uint64_t FreeBytes(const std::string& profile_name,
                        const std::string& segment_id) const;

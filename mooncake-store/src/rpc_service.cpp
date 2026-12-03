@@ -2142,6 +2142,19 @@ std::string MasterService::GetVSegmentStatusLogLine() const {
     return os.str();
 }
 
+std::vector<vsegment::VSegmentView> MasterService::GetActiveVSegmentViews()
+    const {
+    if (vsegment_init_state_.load(std::memory_order_acquire) !=
+        VSegmentInitState::kReady)
+        return {};
+    return vsegment_service_->ActiveViews();
+}
+
+std::vector<vsegment::VSegmentView>
+WrappedMasterService::GetActiveVSegmentViews() const {
+    return master_service_.GetActiveVSegmentViews();
+}
+
 std::string WrappedMasterService::GetVSegmentStatusLogLine() const {
     return master_service_.GetVSegmentStatusLogLine();
 }

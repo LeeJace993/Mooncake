@@ -346,6 +346,7 @@ class WrappedMasterService {
     // quota generation/profiles, installed partitions, vsegment count and
     // pool composition). Forwarded for the periodic VSegment Status log.
     std::string GetVSegmentStatusLogLine() const;
+    std::vector<vsegment::VSegmentView> GetActiveVSegmentViews() const;
     // One-line capacity summary (used / capacity (pct), available, formed,
     // quota). Forwarded for the periodic VSegment Storage log; empty when
     // vsegment is disabled.

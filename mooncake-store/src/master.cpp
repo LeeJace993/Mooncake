@@ -228,6 +228,8 @@ DEFINE_uint32(vsegment_member_count, 0,
               "vsegment auto-plan: number of distinct members per vsegment");
 DEFINE_uint64(vsegment_stripe_size, 0,
               "vsegment auto-plan: stripe size in bytes");
+DEFINE_uint32(vsegment_initial_count, 1,
+              "Initial number of VSegments per partition and profile");
 DEFINE_uint64(vsegment_member_extent_size, 0,
               "vsegment auto-plan: extent size per member in bytes");
 DEFINE_double(vsegment_reserved_ratio, 0.0,
@@ -1558,6 +1560,7 @@ BuildVSegmentAutoPlanPolicy(const mooncake::MasterConfig& config) {
         return std::nullopt;
     }
     mooncake::vsegment::VSegmentUserPolicy policy;
+    policy.initial_vsegment_count = FLAGS_vsegment_initial_count;
     policy.member_count = FLAGS_vsegment_member_count;
     policy.stripe_size = FLAGS_vsegment_stripe_size;
     policy.member_extent_size = FLAGS_vsegment_member_extent_size;
@@ -1577,10 +1580,11 @@ BuildVSegmentAutoPlanPolicy(const mooncake::MasterConfig& config) {
         }
     }
     LOG(INFO) << "VSegment auto-plan policy: member_count="
-              << policy.member_count << ", stripe_size="
-              << policy.stripe_size << ", member_extent_size="
-              << policy.member_extent_size << ", reserved_ratio="
-              << policy.reserved_ratio << ", required_medium="
+              << policy.member_count << ", stripe_size=" << policy.stripe_size
+              << ", member_extent_size=" << policy.member_extent_size
+              << ", reserved_ratio=" << policy.reserved_ratio
+              << ", initial_vsegment_count=" << policy.initial_vsegment_count
+              << ", required_medium="
               << (policy.required_medium.empty() ? "auto"
                                                  : policy.required_medium)
               << ", io_alignment=" << policy.io_alignment;
@@ -1950,6 +1954,8 @@ int main(int argc, char* argv[]) {
                 auto_plan_policy->member_extent_size;
             supervisor_config.vsegment_auto_plan_reserved_ratio =
                 auto_plan_policy->reserved_ratio;
+            supervisor_config.vsegment_auto_plan_initial_count =
+                auto_plan_policy->initial_vsegment_count;
             supervisor_config.vsegment_auto_plan_required_medium =
                 auto_plan_policy->required_medium;
             supervisor_config.vsegment_auto_plan_io_alignment =

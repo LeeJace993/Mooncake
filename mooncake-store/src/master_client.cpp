@@ -4,11 +4,13 @@
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <optional>
 #include <ostream>
@@ -61,6 +63,94 @@ std::optional<uint16_t> ParsePartitionSlot(
         return std::nullopt;
     }
     return static_cast<uint16_t>(value);
+}
+
+// Only retry a Start that the master explicitly rejected while forming a
+// volume. Transport errors may have already created a reservation.
+template <typename Attempt>
+void RetryDuringVSegmentCreation(Attempt attempt) {
+    using namespace std::chrono;
+    const auto started = steady_clock::now();
+    static const auto timeout = [] {
+        uint32_t value = 5000;
+        if (const char* raw =
+                std::getenv("MC_VSEGMENT_CREATE_RETRY_TIMEOUT_MS")) {
+            const auto end = raw + std::char_traits<char>::length(raw);
+            uint32_t parsed = 0;
+            const auto [ptr, err] = std::from_chars(raw, end, parsed);
+            if (err == std::errc{} && ptr == end) value = parsed;
+        }
+        return milliseconds(value);
+    }();
+    const auto deadline = started + timeout;
+    auto delay = milliseconds(5);
+    unsigned retries = 0;
+    bool pending = true;
+    while (pending) {
+        std::this_thread::sleep_until(
+            std::min(deadline, steady_clock::now() + delay));
+        if (steady_clock::now() >= deadline) break;
+        ++retries;
+        pending = attempt();
+        delay = std::min(delay * 2, milliseconds(100));
+    }
+    LOG(INFO)
+        << "vsegment_start_retry retries=" << retries << " pending=" << pending
+        << " elapsed_us="
+        << duration_cast<microseconds>(steady_clock::now() - started).count();
+}
+
+template <typename Result>
+bool IsVSegmentCreating(const Result& result) {
+    return !result && result.error() == ErrorCode::VSEGMENT_CREATING;
+}
+
+ReplicateConfig ConfigForStartSubset(const ReplicateConfig& config,
+                                     const std::vector<size_t>& indices) {
+    auto subset = config;
+    if (subset.group_ids) {
+        subset.group_ids->clear();
+        for (size_t i : indices)
+            subset.group_ids->push_back(config.group_ids->at(i));
+    }
+    return subset;
+}
+
+template <typename Send>
+std::vector<tl::expected<PutStartResult, ErrorCode>>
+StartBatchWithCreationRetry(const std::vector<std::string>& keys,
+                            const std::vector<std::vector<uint64_t>>& lengths,
+                            const ReplicateConfig& config, Send send) {
+    if (lengths.size() != keys.size() ||
+        (config.group_ids && config.group_ids->size() != keys.size())) {
+        return {keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    auto results = send(keys, lengths, config);
+    std::vector<size_t> pending;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (IsVSegmentCreating(results[i])) pending.push_back(i);
+    }
+    if (pending.empty()) return results;
+    RetryDuringVSegmentCreation([&] {
+        std::vector<std::string> retry_keys;
+        std::vector<std::vector<uint64_t>> retry_lengths;
+        for (size_t index : pending) {
+            retry_keys.push_back(keys[index]);
+            retry_lengths.push_back(lengths[index]);
+        }
+        auto batch = send(retry_keys, retry_lengths,
+                          ConfigForStartSubset(config, pending));
+        std::vector<size_t> still_pending;
+        for (size_t j = 0; j < pending.size(); ++j) {
+            const size_t index = pending[j];
+            results[index] = std::move(batch[j]);
+            if (IsVSegmentCreating(results[index]))
+                still_pending.push_back(index);
+        }
+        pending.swap(still_pending);
+        return !pending.empty();
+    });
+    return results;
 }
 
 }  // namespace
@@ -827,6 +917,12 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                 breakdown_log ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
             auto response = result->result();
+            if (response.size() != input_size) {
+                LOG(ERROR) << "Batch RPC returned " << response.size()
+                           << " results for " << input_size << " keys";
+                co_return std::vector<tl::expected<ResultType, ErrorCode>>(
+                    input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+            }
             if (breakdown_log) {
                 result_parse_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1741,17 +1837,38 @@ MasterClient::PutStart(const std::string& key,
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<
-        &WrappedMasterService::PutStart, PutStartResult>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
-        client_id_, key, total_slice_length, config, tenant_id_.value(),
-        trace_id);
+    auto start = [&] {
+        return InvokeRoutedWithSlotRetry<&WrappedMasterService::PutStart,
+                                         PutStartResult>(
+            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            client_id_, key, total_slice_length, config, tenant_id_.value(),
+            trace_id);
+    };
+    auto result = start();
+    if (IsVSegmentCreating(result)) {
+        RetryDuringVSegmentCreation([&] {
+            result = start();
+            return IsVSegmentCreating(result);
+        });
+    }
     timer.LogResponseExpected(result);
     return result;
 }
 
 std::vector<tl::expected<PutStartResult, ErrorCode>>
 MasterClient::BatchPutStart(
+    const std::vector<std::string>& keys,
+    const std::vector<std::vector<uint64_t>>& slice_lengths,
+    const ReplicateConfig& config) {
+    return StartBatchWithCreationRetry(
+        keys, slice_lengths, config,
+        [this](const auto& subset, const auto& lengths, const auto& policy) {
+            return BatchPutStartOnce(subset, lengths, policy);
+        });
+}
+
+std::vector<tl::expected<PutStartResult, ErrorCode>>
+MasterClient::BatchPutStartOnce(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<uint64_t>>& slice_lengths,
     const ReplicateConfig& config) {
@@ -1803,10 +1920,13 @@ MasterClient::BatchPutStart(
             group_total_slice_lengths.push_back(total_slice_lengths[idx]);
         }
 
-        auto group_result = invoke_batch_rpc<
-            &WrappedMasterService::BatchPutStart, PutStartResult>(
-            group_keys.size(), client_id_, group_keys,
-            group_total_slice_lengths, config, tenant_id_.value(), trace_id);
+        auto group_result =
+            invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
+                             PutStartResult>(
+                group_keys.size(), client_id_, group_keys,
+                group_total_slice_lengths,
+                ConfigForStartSubset(config, indices), tenant_id_.value(),
+                trace_id);
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -1826,11 +1946,13 @@ MasterClient::BatchPutStart(
             for (size_t idx : group_orig) {
                 group_total_slice_lengths.push_back(total_slice_lengths[idx]);
             }
-            auto group_result = invoke_batch_rpc<
-                &WrappedMasterService::BatchPutStart, PutStartResult>(
-                group_keys.size(), client_id_, group_keys,
-                group_total_slice_lengths, config, tenant_id_.value(),
-                trace_id);
+            auto group_result =
+                invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
+                                 PutStartResult>(
+                    group_keys.size(), client_id_, group_keys,
+                    group_total_slice_lengths,
+                    ConfigForStartSubset(config, group_orig),
+                    tenant_id_.value(), trace_id);
             if (group_result.size() != group_orig.size()) {
                 return false;
             }
@@ -2067,17 +2189,38 @@ MasterClient::UpsertStart(const std::string& key,
     }
 
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
-    auto result = InvokeRoutedWithSlotRetry<
-        &WrappedMasterService::UpsertStart, PutStartResult>(
-        /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
-        client_id_, key, total_slice_length, config, tenant_id_.value(),
-        trace_id);
+    auto start = [&] {
+        return InvokeRoutedWithSlotRetry<&WrappedMasterService::UpsertStart,
+                                         PutStartResult>(
+            /*timing=*/nullptr, tenant_id_.value(), key, /*rpc_stat_key=*/0,
+            client_id_, key, total_slice_length, config, tenant_id_.value(),
+            trace_id);
+    };
+    auto result = start();
+    if (IsVSegmentCreating(result)) {
+        RetryDuringVSegmentCreation([&] {
+            result = start();
+            return IsVSegmentCreating(result);
+        });
+    }
     timer.LogResponseExpected(result);
     return result;
 }
 
 std::vector<tl::expected<PutStartResult, ErrorCode>>
 MasterClient::BatchUpsertStart(
+    const std::vector<std::string>& keys,
+    const std::vector<std::vector<uint64_t>>& slice_lengths,
+    const ReplicateConfig& config) {
+    return StartBatchWithCreationRetry(
+        keys, slice_lengths, config,
+        [this](const auto& subset, const auto& lengths, const auto& policy) {
+            return BatchUpsertStartOnce(subset, lengths, policy);
+        });
+}
+
+std::vector<tl::expected<PutStartResult, ErrorCode>>
+MasterClient::BatchUpsertStartOnce(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<uint64_t>>& slice_lengths,
     const ReplicateConfig& config) {
@@ -2130,7 +2273,8 @@ MasterClient::BatchUpsertStart(
             invoke_batch_rpc<&WrappedMasterService::BatchUpsertStart,
                              PutStartResult>(
                 group_keys.size(), client_id_, group_keys,
-                group_total_slice_lengths, config, tenant_id_.value());
+                group_total_slice_lengths,
+                ConfigForStartSubset(config, indices), tenant_id_.value());
         for (size_t j = 0; j < indices.size(); ++j) {
             results[indices[j]] = std::move(group_result[j]);
         }
@@ -2153,7 +2297,9 @@ MasterClient::BatchUpsertStart(
                 invoke_batch_rpc<&WrappedMasterService::BatchUpsertStart,
                                  PutStartResult>(
                     group_keys.size(), client_id_, group_keys,
-                    group_total_slice_lengths, config, tenant_id_.value());
+                    group_total_slice_lengths,
+                    ConfigForStartSubset(config, group_orig),
+                    tenant_id_.value());
             if (group_result.size() != group_orig.size()) {
                 return false;
             }

@@ -223,6 +223,7 @@ class VSegmentManager {
     ErrorCode TransitionLifecycle(const std::string& vsegment_id,
                                   Lifecycle target);
 
+    void AppendActiveViews(std::vector<VSegmentView>& views) const;
     PartitionVSegmentSnapshot Snapshot() const;
     ErrorCode Restore(const PartitionVSegmentSnapshot& snapshot,
                       std::string* detail = nullptr);

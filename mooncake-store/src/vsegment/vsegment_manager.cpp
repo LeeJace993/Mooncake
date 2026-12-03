@@ -179,6 +179,12 @@ VSegmentPutStartResult VSegmentManager::StartPut(
         return {ErrorCode::INVALID_PARAMS, operation_id, {},
                 "NoF object length must satisfy profile io_alignment"};
 
+    if (length > profile.member_extent_size * profile.member_count)
+        return {ErrorCode::NO_AVAILABLE_HANDLE,
+                operation_id,
+                {},
+                "object exceeds the capacity of one vsegment"};
+
     for (int pass = 0; pass < 2; ++pass) {
         std::shared_ptr<VSegmentDeferredCommitHandle> fence;
         bool allocated = false;
@@ -216,8 +222,32 @@ VSegmentPutStartResult VSegmentManager::StartPut(
                 fence = latest_persist_;
                 allocated = true;
             }
-            for (auto& [id, managed] : vsegments_) {
-                if (allocated) break;
+            // Spread new reservations over the active volumes of this profile.
+            // Avoid computing free space or allocating a candidate list for a
+            // single-volume partition and for retries with an existing handle.
+            using Iterator = decltype(vsegments_)::iterator;
+            std::vector<std::pair<uint64_t, Iterator>> candidates;
+            if (!allocated && vsegments_.size() > 1) {
+                for (auto it = vsegments_.begin(); it != vsegments_.end();
+                     ++it) {
+                    const auto& managed = it->second;
+                    if (managed.lifecycle == Lifecycle::ACTIVE &&
+                        managed.profile_name == profile_name) {
+                        candidates.emplace_back(
+                            managed.logical_allocator->FreeBytes(), it);
+                    }
+                }
+                std::sort(candidates.begin(), candidates.end(),
+                          [](const auto& a, const auto& b) {
+                              if (a.first != b.first) return a.first > b.first;
+                              return a.second->first < b.second->first;
+                          });
+            }
+            const bool single = vsegments_.size() == 1;
+            const size_t count = single ? 1 : candidates.size();
+            for (size_t i = 0; !allocated && i < count; ++i) {
+                auto& [id, managed] =
+                    *(single ? vsegments_.begin() : candidates[i].second);
                 if (std::find(excluded_vsegments.begin(),
                               excluded_vsegments.end(), id) !=
                     excluded_vsegments.end())
@@ -885,6 +915,16 @@ PartitionVSegmentSnapshot VSegmentManager::SnapshotLocked() const {
     return snapshot;
 }
 
+void VSegmentManager::AppendActiveViews(
+    std::vector<VSegmentView>& views) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!owned_) return;
+    for (const auto& [id, managed] : vsegments_) {
+        if (managed.lifecycle == Lifecycle::ACTIVE)
+            views.push_back(managed.view);
+    }
+}
+
 PartitionVSegmentSnapshot VSegmentManager::Snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return SnapshotLocked();
@@ -1197,23 +1237,9 @@ void VSegmentManager::ComputePoolCapacity() {
     for (const auto& config : quota_configs_) {
         auto profile = profiles_.find(config.profile_name);
         if (profile == profiles_.end()) continue;
-        const uint64_t extent = profile->second.member_extent_size;
-        const uint64_t members = profile->second.member_count;
-        if (extent == 0 || members == 0) continue;
-        std::set<std::string> segments;
-        uint64_t units = 0;
-        for (const auto& quota : config.quotas) {
-            // A segment appears once per quota; count duplicate entries once.
-            if (!segments.insert(quota.segment_id).second) continue;
-            quota_bytes_ += quota.length;
-            units += quota.length / extent;
-        }
-        // Each vsegment takes one extent from member_count distinct segments,
-        // so only floor(total_units / member_count) groups can be used; the
-        // remainder is discarded. groups * members <= units, so multiplying
-        // groups * members first cannot overflow.
-        const uint64_t groups = units / members;
-        capacity_bytes_ += (groups * members) * extent;
+        for (const auto& quota : config.quotas) quota_bytes_ += quota.length;
+        capacity_bytes_ +=
+            physical_allocator_.FormableFreeBytes(profile->second);
     }
 }
 

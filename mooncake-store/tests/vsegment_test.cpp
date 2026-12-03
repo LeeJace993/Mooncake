@@ -670,6 +670,90 @@ TEST(VSegmentConfigTest, ValidatesPublishedConfigAgainstSegmentGeometry) {
               ErrorCode::INVALID_PARAMS);
 }
 
+// 成员槽计数：N 个 vsegment 各需 member_count 个互不相同的成员段、每
+// 成员切一个 member_extent_size；同一段跨 vsegment 可复用（段级槽数上限
+// min(N, Σ quota.length / member_extent_size)）。旧的「每段 >= N *
+// member_extent_size」仅在段数恰等于 member_count 时等价，冗余段场景
+// 过严（分配器允许不同 vsegment 选用不同成员段）。
+TEST(VSegmentConfigTest, PublishedConfigCountsMemberSlots) {
+    auto profile = Profile();  // M=2, member_extent_size=256
+    profile.initial_vsegment_count = 2;
+    PartitionVSegmentConfig config;
+    config.partition_id = "partition-1";
+    config.profile_name = "default";
+    config.config_generation = 1;
+    config.initial_vsegment_count = 2;
+
+    // 5 段 × 256B：每段 1 槽，总 5 槽 >= N*M=4 → 通过（旧校验：每段
+    // 256 < 512 → 拒绝）。两个 vsegment 可选用不同成员段。
+    std::vector<PartitionPSegmentQuota> quotas;
+    std::vector<PSegmentGeometry> segments;
+    for (int i = 0; i < 5; ++i) {
+        const auto id = "segment-" + std::to_string(i);
+        quotas.push_back({id, 0, 256});
+        segments.push_back({id, 256, 0, 8, "DRAM", true, true, ""});
+    }
+    config.quotas = quotas;
+    EXPECT_EQ(ValidatePublishedConfig({profile}, {config}, segments, {}),
+              ErrorCode::OK);
+
+    // 3 段 × 256B：3 槽 < 4 → 拒绝，detail 报实际槽数缺口。
+    config.quotas = {quotas[0], quotas[1], quotas[2]};
+    std::string detail;
+    EXPECT_EQ(ValidatePublishedConfig({profile}, {config},
+                                      {segments[0], segments[1], segments[2]},
+                                      {}, &detail),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(detail.find("member slots"), std::string::npos);
+
+    // 单段 1024B：floor 槽数 4，但段级槽数封顶 N=2 → 2 槽 < 4 → 拒绝
+    // （单 vsegment 需 2 个不同成员段，无法全落在一个段上）。
+    config.quotas = {{"segment-x", 0, 1024}};
+    EXPECT_EQ(
+        ValidatePublishedConfig(
+            {profile}, {config},
+            {{"segment-x", 1024, 0, 8, "DRAM", true, true, ""}}, {}, &detail),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(detail.find("member slots"), std::string::npos);
+}
+
+TEST(VSegmentConfigTest, QuotaSnapshotCountsMemberSlots) {
+    auto profile = Profile();  // M=2, member_extent_size=256
+    profile.initial_vsegment_count = 2;
+    PartitionPhysicalQuotaSnapshot snapshot;
+    snapshot.config_generation = 1;
+    snapshot.policy_digest = "policy";
+    snapshot.default_profile = "default";
+    snapshot.profile_specs = {profile};
+
+    // 5 段 × 256B：每段 1 槽，总 5 槽 >= N*M=4 → 通过（旧校验拒绝）。
+    std::vector<PSegmentExtent> extents;
+    std::vector<PSegmentGeometry> segments;
+    for (int i = 0; i < 5; ++i) {
+        const auto id = "segment-" + std::to_string(i);
+        extents.push_back({id, 0, 256});
+        segments.push_back({id, 256, 0, 8, "DRAM", true, true, ""});
+    }
+    snapshot.quotas = {{"partition-1", "default", "DRAM", extents}};
+    EXPECT_EQ(ValidateQuotaSnapshot(snapshot, segments), ErrorCode::OK);
+
+    // 3 槽 < 4 → 拒绝。
+    snapshot.quotas.front().extents = {extents[0], extents[1], extents[2]};
+    std::string detail;
+    EXPECT_EQ(ValidateQuotaSnapshot(
+                  snapshot, {segments[0], segments[1], segments[2]}, &detail),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(detail.find("member slots"), std::string::npos);
+
+    // 单段 1024B：floor 槽数 4，段级封顶 N=2 → 2 槽 < 4 → 拒绝。
+    snapshot.quotas.front().extents = {{"segment-x", 0, 1024}};
+    EXPECT_EQ(ValidateQuotaSnapshot(
+                  snapshot, {{"segment-x", 1024, 0, 8, "DRAM", true, true, ""}},
+                  &detail),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(detail.find("member slots"), std::string::npos);
+}
+
 TEST(PartitionQuotaPlannerTest, SplitsEveryMediumAcrossAllPartitions) {
     PartitionQuotaPlanRequest request;
     request.config_generation = 7;
@@ -1199,6 +1283,71 @@ TEST(PartitionQuotaAllocatorTest, PreservesConfiguredMemberOrder) {
     EXPECT_EQ(allocation.view.members[1].segment_id, "segment-a");
 }
 
+TEST(PartitionQuotaAllocatorTest, RandomizesMemberSelectionAcrossSegments) {
+    auto config = Config();
+    config.quotas.push_back({"segment-c", 2048, 16384});
+    config.quotas.push_back({"segment-d", 3072, 16384});
+    config.quotas[0].length = 16384;
+    config.quotas[1].length = 16384;
+    PartitionQuotaAllocator allocator(config);
+    const std::vector<std::string> quota_order = {"segment-a", "segment-b",
+                                                  "segment-c", "segment-d"};
+    auto rank = [&quota_order](const std::string& segment_id) {
+        return std::find(quota_order.begin(), quota_order.end(), segment_id) -
+               quota_order.begin();
+    };
+    std::set<std::string> used;
+    for (int i = 0; i < 32; ++i) {
+        auto allocation =
+            allocator.Allocate("vs-" + std::to_string(i), Profile());
+        ASSERT_TRUE(allocation);
+        ASSERT_EQ(allocation.view.members.size(), 2);
+        EXPECT_LT(rank(allocation.view.members[0].segment_id),
+                  rank(allocation.view.members[1].segment_id));
+        EXPECT_EQ(ValidateView(allocation.view, Profile()), ErrorCode::OK);
+        for (const auto& member : allocation.view.members)
+            used.insert(member.segment_id);
+    }
+    // All candidates retain space throughout. A fixed first-two selection
+    // uses two segments; random selection does so with probability (1/6)^32.
+    EXPECT_GE(used.size(), 3);
+}
+
+TEST(PartitionQuotaAllocatorTest, RandomInitialSelectionLeavesFeasibleMembers) {
+    auto profile = Profile();
+    profile.initial_vsegment_count = 2;
+    auto config = Config();
+    config.initial_vsegment_count = 2;
+    config.quotas = {{"a", 0, 512}, {"b", 0, 256}, {"c", 0, 256}};
+    for (int trial = 0; trial < 64; ++trial) {
+        PartitionQuotaAllocator allocator(config);
+        ASSERT_TRUE(allocator.Allocate("first", profile));
+        ASSERT_TRUE(allocator.Allocate("second", profile));
+    }
+}
+
+TEST(PartitionQuotaAllocatorTest, RandomSelectionSkipsUnavailableSegments) {
+    auto config = Config();
+    config.quotas.push_back({"segment-small", 0, 128});
+    config.quotas.push_back({"segment-excluded", 0, 512});
+    config.quotas[0].length = 256;
+    config.quotas.push_back({"segment-a", 256, 256});
+    PartitionQuotaAllocator allocator(config);
+    const std::set<std::string> excluded{"segment-excluded"};
+    auto profile = Profile();
+    profile.required_medium = "nof";
+    auto allocation = allocator.Allocate("vs-1", profile, &excluded);
+    ASSERT_TRUE(allocation);
+    ASSERT_EQ(allocation.view.members.size(), 2);
+    EXPECT_EQ(allocation.view.members[0].segment_id, "segment-a");
+    EXPECT_EQ(allocation.view.members[1].segment_id, "segment-b");
+    EXPECT_EQ(allocator.FreeBytes("segment-small"), 128);
+    EXPECT_EQ(allocator.FreeBytes("segment-excluded"), 512);
+    EXPECT_EQ(allocator.Release(allocation.view), ErrorCode::OK);
+    EXPECT_EQ(allocator.FreeBytes("segment-a"), 512);
+    EXPECT_EQ(allocator.FreeBytes("segment-b"), 512);
+}
+
 TEST(CreationCoordinatorTest, ConcurrentCallersShareOneCreation) {
     CreationCoordinator coordinator;
     std::atomic<int> calls{0};
@@ -1393,6 +1542,18 @@ TEST(VSegmentManagerTest, RetireReturnsExtentsToPartitionQuota) {
                                           Lifecycle::RETIRED),
               ErrorCode::OK);
     EXPECT_TRUE(manager.Create("default"));
+}
+
+TEST(VSegmentManagerTest, CapacityRequiresDistinctDisksAndContiguousExtents) {
+    auto config = Config();
+    config.quotas = {{"A", 0, 2560},  {"B", 0, 128},   {"B", 128, 128},
+                     {"B", 512, 128}, {"B", 768, 128}, {"B", 1024, 256}};
+    VSegmentManager manager(config, {Profile()}, Committer());
+    const auto stats = manager.Stats();
+    EXPECT_EQ(stats.quota_bytes, 3328u);
+    // B supplies two full extents, including the joined adjacent ranges.
+    // Its separated tails cannot form another member to pair with A.
+    EXPECT_EQ(stats.capacity_bytes, 1024u);
 }
 
 TEST(VSegmentManagerTest, StatsExcludeRetiredVSegmentsFromFormedCapacity) {
@@ -2446,6 +2607,15 @@ TEST(VSegmentServiceTest, PrecreatesConfiguredInitialVSegments) {
                             [](const auto& item) {
                                 return item.lifecycle == Lifecycle::ACTIVE;
                             }));
+    const auto first = service.StartPut("partition-1", 1, "first", 64);
+    const auto second = service.StartPut("partition-1", 1, "second", 64);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_NE(first.replica.vsegment_id, second.replica.vsegment_id);
+    const auto retry = service.StartPut("partition-1", 1, "first", 64);
+    ASSERT_TRUE(retry);
+    EXPECT_EQ(retry.replica.vsegment_id, first.replica.vsegment_id);
+    EXPECT_EQ(service.ActiveViews().size(), 2u);
 }
 
 TEST(VSegmentServiceTest, ReconcilesManagerFromPartitionRouteEpoch) {

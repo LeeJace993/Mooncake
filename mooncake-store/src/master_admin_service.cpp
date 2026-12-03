@@ -1242,6 +1242,14 @@ void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
 
     http_server_.set_http_handler<GET>(
+        "/vsegment/layouts",
+        [this](coro_http_request&, coro_http_response& resp) {
+            WithActiveService(resp, [&](auto service) {
+                WriteJsonResponse(resp, status_type::ok,
+                                  service->GetActiveVSegmentViews());
+            });
+        });
+    http_server_.set_http_handler<GET>(
         "/metrics", [this](coro_http_request& req, coro_http_response& resp) {
             HandleMetrics(req, resp);
         });

@@ -47,6 +47,7 @@ class VSegmentService final {
     void RefreshMetrics(bool force = false);
     ErrorCode SnapshotPartition(const std::string& partition_id,
                                 PartitionVSegmentSnapshot* snapshot);
+    std::vector<VSegmentView> ActiveViews();
     std::vector<PartitionVSegmentSnapshot> SnapshotAllPartitions();
     ErrorCode ReconcileObjectReferences(
         const std::string& partition_id,

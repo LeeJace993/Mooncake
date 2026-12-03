@@ -943,6 +943,16 @@ class MasterClient {
                           ReplicaType replica_type);
 
    private:
+    std::vector<tl::expected<PutStartResult, ErrorCode>> BatchUpsertStartOnce(
+        const std::vector<std::string>& keys,
+        const std::vector<std::vector<uint64_t>>& slice_lengths,
+        const ReplicateConfig& config);
+
+    std::vector<tl::expected<PutStartResult, ErrorCode>> BatchPutStartOnce(
+        const std::vector<std::string>& keys,
+        const std::vector<std::vector<uint64_t>>& slice_lengths,
+        const ReplicateConfig& config);
+
     /**
      * @brief Generic RPC invocation helper for single-result operations
      * @tparam ServiceMethod Pointer to WrappedMasterService member function
