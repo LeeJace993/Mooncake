@@ -49,6 +49,7 @@ struct Config {
     int notify_rpc_reuse_limit{4};
     int notify_rpc_timeout_ms{3000};
     int notify_count{1};
+    int notify_delay_us{0};
     int batch_keys_count{1};
     uint64_t key_pool_size{0};
     size_t notify_queue_max{65536};

@@ -84,6 +84,7 @@ bool VerifyPattern(const void *buffer, uint64_t actual_size,
 }
 
 std::string NormalizeOperation(const std::string &operation) {
+    if (operation == "wait_before_notify") return operation;
     if (operation == "setStringView" || operation == "upsert") return "upsert";
     if (operation == "upsertFrom" || operation == "upsert_from")
         return "upsertFrom";
@@ -108,6 +109,10 @@ bool ValidateOperations(const std::vector<std::string> &operations,
         if (normalized.empty()) {
             *error = std::string("unsupported operation in ") + field + ": " +
                      operation;
+            return false;
+        }
+        if (normalized == "wait_before_notify" && !registered_buffer_available) {
+            *error = "wait_before_notify is only valid in the writer pipeline";
             return false;
         }
         if (!registered_buffer_available &&
@@ -198,6 +203,13 @@ class PipelineExecutor {
    private:
     bool ExecuteOne(const std::string &metric_name,
                     const std::string &operation, RequestContext &context) {
+        if (operation == "wait_before_notify") {
+            const auto start = std::chrono::steady_clock::now();
+            std::this_thread::sleep_until(
+                start + std::chrono::microseconds(config_.notify_delay_us));
+            metrics_.Record(metric_name, ElapsedMs(start), true, 0);
+            return true;
+        }
         if (operation == "upsert") {
             bool all_ok = true;
             std::string owned;

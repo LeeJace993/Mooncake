@@ -149,6 +149,12 @@ bool LoadConfig(const std::string &path, Config *config, std::string *error) {
             "notify_rpc_reuse_limit", cfg.notify_rpc_reuse_limit).asInt();
         cfg.notify_rpc_timeout_ms =
             root.get("notify_rpc_timeout_ms", cfg.notify_rpc_timeout_ms).asInt();
+        if (root.isMember("notify_delay_us")) {
+            const auto &delay = root["notify_delay_us"];
+            if (!delay.isInt() || delay.asInt() < 0)
+                throw std::runtime_error("notify_delay_us must be a nonnegative integer");
+            cfg.notify_delay_us = delay.asInt();
+        }
         cfg.notify_count = root.get("notify_count", cfg.notify_count).asInt();
         cfg.batch_keys_count =
             root.get("batch_keys_count", cfg.batch_keys_count).asInt();
