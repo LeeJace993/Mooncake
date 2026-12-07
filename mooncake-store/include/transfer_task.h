@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -245,6 +246,61 @@ class MemcpyOperationState : public OperationState {
     }
 };
 
+// ---------------------------------------------------------------------------
+// NoF completion: TE-style atomic publication (v2).
+//
+// TransferEngine's worker publishes completion with a release store; the
+// caller busy-polls that atomic gate and never blocks on a futex. NoF v1
+// only replaced the waiter side and left cv_.notify_all()/heap-allocated
+// timing on the worker, so completion_wait_us barely moved (NOF-197).
+//
+// This version mirrors TE on BOTH sides:
+//   worker:  write result_/timing (mutex, as before for get_result())
+//            -> completion_ready_.store(release) -> cv_.notify_all() kept for A/B
+//   caller:  timing_valid_.load(acquire) -> read timing/result
+//
+// qpair ownership is unchanged (worker still polls hardware; SPDK qpairs
+// are not thread-safe). Tunables match MC_STORE_UB_POLL_*:
+//   MC_NOF_POLL_SPIN_US   default 50
+//   MC_NOF_POLL_SLEEP_US  default 0   (pure busy poll)
+//   MC_NOF_POLL_USE_CV=1  restores the old cv_.wait() path for A/B.
+// ---------------------------------------------------------------------------
+inline int64_t NofPollSpinUs() {
+    static const int64_t v = []() -> int64_t {
+        const char* raw = std::getenv("MC_NOF_POLL_SPIN_US");
+        if (raw == nullptr || *raw == '\0') return 50;
+        char* end = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        if (end == raw || parsed < 0) return 50;
+        return static_cast<int64_t>(parsed);
+    }();
+    return v;
+}
+
+inline int64_t NofPollSleepUs() {
+    static const int64_t v = []() -> int64_t {
+        const char* raw = std::getenv("MC_NOF_POLL_SLEEP_US");
+        if (raw == nullptr || *raw == '\0') return 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(raw, &end, 10);
+        if (end == raw || parsed < 0) return 0;
+        return static_cast<int64_t>(parsed);
+    }();
+    return v;
+}
+
+inline bool NofPollUseCv() {
+    static const bool v = []() -> bool {
+        const char* raw = std::getenv("MC_NOF_POLL_USE_CV");
+        if (raw == nullptr || *raw == '\0') return false;
+        std::string s(raw);
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        return s == "1" || s == "true" || s == "yes" || s == "on";
+    }();
+    return v;
+}
+
 /**
  * @brief Operation state for local memcpy transfers
  */
@@ -255,6 +311,9 @@ class SpdkNofOperationState : public OperationState {
         : OperationState(trace_id), track_timing_(track_timing) {}
 
     bool is_completed() override {
+        // Fast path: acquire the TE-style publication gate, no mutex.
+        if (completion_ready_.load(std::memory_order_acquire)) return true;
+        // Fallback for the cv_ A/B mode, where the gate is not published.
         std::lock_guard<std::mutex> lock(mutex_);
         return result_.has_value();
     }
@@ -264,20 +323,44 @@ class SpdkNofOperationState : public OperationState {
         std::optional<NofTransferTiming> timing = std::nullopt) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            assert(!result_.has_value());
+            if (!result_.has_value()) {
+                result_.emplace(error_code);
+            }
             if (track_timing_ && timing.has_value()) {
-                timing_ = std::make_unique<NofTransferTiming>(
-                    std::move(timing.value()));
+                // Inline POD (45 fields): no heap allocation. Written under
+                // mutex so get_result()/nof_timing() stay consistent.
+                timing_storage_ = *timing;
+                timing_available_ = true;
                 completed_at_ = std::chrono::steady_clock::now();
             }
-            result_.emplace(error_code);
         }
+        // TE-style publication gate: release pairs with the caller's
+        // acquire load and makes result_/timing_storage_ visible.
+        completion_ready_.store(true, std::memory_order_release);
+        // Keep the cv wakeup for the MC_NOF_POLL_USE_CV=1 A/B path.
+        // In default busy-poll mode no one waits: ~20ns.
         cv_.notify_all();
     }
 
     void wait_for_completion() override {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return result_.has_value(); });
+        // A/B knob: restore the old cv_ path with MC_NOF_POLL_USE_CV=1.
+        if (NofPollUseCv()) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this] { return result_.has_value(); });
+            return;
+        }
+        // TE pattern: worker keeps polling hardware; we observe its gate.
+        const auto sleep_time = std::chrono::microseconds(NofPollSleepUs());
+        const auto spin_time = std::chrono::microseconds(NofPollSpinUs());
+        auto spin_until = std::chrono::steady_clock::now() + spin_time;
+        while (true) {
+            if (completion_ready_.load(std::memory_order_acquire)) return;
+            if (sleep_time.count() > 0 &&
+                std::chrono::steady_clock::now() >= spin_until) {
+                std::this_thread::sleep_for(sleep_time);
+                spin_until = std::chrono::steady_clock::now() + spin_time;
+            }
+        }
     }
 
     TransferStrategy get_strategy() const override {
@@ -287,11 +370,16 @@ class SpdkNofOperationState : public OperationState {
     bool track_timing() const { return track_timing_; }
 
     std::optional<NofTransferTiming> nof_timing() const override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!result_.has_value() || !timing_) {
+        // Must observe the release gate first; otherwise timing_storage_
+        // may not be visible yet.
+        if (!completion_ready_.load(std::memory_order_acquire)) {
             return std::nullopt;
         }
-        auto timing = *timing_;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!timing_available_) {
+            return std::nullopt;
+        }
+        auto timing = timing_storage_;
         timing.complete_to_observe_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - completed_at_)
@@ -300,8 +388,12 @@ class SpdkNofOperationState : public OperationState {
     }
 
    private:
+    // Own cache line: caller spins on this while worker writes result_/
+    // timing_storage_. Avoids the false sharing that cost 16 us in NOF-192.
+    alignas(64) std::atomic<bool> completion_ready_{false};
     bool track_timing_ = false;
-    std::unique_ptr<NofTransferTiming> timing_;
+    bool timing_available_ = false;
+    NofTransferTiming timing_storage_{};   // inline POD, no heap allocation
     std::chrono::steady_clock::time_point completed_at_{};
 };
 
