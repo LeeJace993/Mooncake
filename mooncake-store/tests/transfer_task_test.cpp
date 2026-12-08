@@ -69,6 +69,55 @@ TEST_F(TransferTaskTest, MemcpyOperationState) {
     EXPECT_EQ(state->get_result(), ErrorCode::OK);
 }
 
+TEST_F(TransferTaskTest, SpdkNofOperationStatePublishesCompletion) {
+    SpdkNofOperationState state(/*trace_id=*/0, /*track_timing=*/true);
+    EXPECT_FALSE(state.is_completed());
+
+    NofTransferTiming timing;
+    timing.worker_index = 7;
+    timing.total_us = 123;
+    state.set_completed(ErrorCode::OK, timing);
+
+    EXPECT_TRUE(state.is_completed());
+    EXPECT_EQ(state.get_result(), ErrorCode::OK);
+    auto observed = state.nof_timing();
+    ASSERT_TRUE(observed.has_value());
+    EXPECT_EQ(observed->worker_index, 7);
+    EXPECT_EQ(observed->total_us, 123);
+    EXPECT_GE(observed->complete_to_observe_us, 0);
+}
+
+TEST_F(TransferTaskTest, SpdkNofOperationStateIgnoresDuplicateCompletion) {
+    SpdkNofOperationState state(/*trace_id=*/0, /*track_timing=*/true);
+
+    NofTransferTiming first;
+    first.worker_index = 3;
+    first.total_us = 111;
+    state.set_completed(ErrorCode::OK, first);
+
+    NofTransferTiming second;
+    second.worker_index = 9;
+    second.total_us = 222;
+    state.set_completed(ErrorCode::TRANSFER_FAIL, second);
+
+    // The first completion wins: result and timing must not be overwritten.
+    EXPECT_EQ(state.get_result(), ErrorCode::OK);
+    auto observed = state.nof_timing();
+    ASSERT_TRUE(observed.has_value());
+    EXPECT_EQ(observed->worker_index, 3);
+    EXPECT_EQ(observed->total_us, 111);
+}
+
+TEST_F(TransferTaskTest, SpdkNofOperationStateCvWaitCompletes) {
+    SpdkNofOperationState state;
+    std::thread waiter([&state] { state.wait_for_completion(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    state.set_completed(ErrorCode::OK);
+    waiter.join();
+    EXPECT_TRUE(state.is_completed());
+    EXPECT_EQ(state.get_result(), ErrorCode::OK);
+}
+
 // Test MemcpyWorkerPool basic functionality
 TEST_F(TransferTaskTest, MemcpyWorkerPoolBasic) {
     MemcpyWorkerPool pool;
