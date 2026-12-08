@@ -359,7 +359,8 @@ class SpdkNofOperationState : public OperationState {
             if (track_timing_ && timing.has_value()) {
                 // Keep the heap allocation: a ~376 B inline POD copied under
                 // the mutex was not benchmarked and grows every state object.
-                timing_ = std::make_unique<NofTransferTiming>(*timing);
+                timing_ =
+                    std::make_unique<NofTransferTiming>(std::move(*timing));
                 completed_at_ = std::chrono::steady_clock::now();
             }
         }
