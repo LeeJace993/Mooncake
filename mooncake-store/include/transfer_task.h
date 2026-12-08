@@ -410,11 +410,9 @@ class SpdkNofOperationState : public OperationState {
     bool track_timing() const { return track_timing_; }
 
     std::optional<NofTransferTiming> nof_timing() const override {
-        // Must observe the release gate first; otherwise timing_ may not be
-        // visible yet.
-        if (!completion_ready_.load(std::memory_order_acquire)) {
-            return std::nullopt;
-        }
+        // timing_ is written under mutex_ before completion is published;
+        // locking here provides the synchronization for this slow path (no
+        // gate check, which could race between result_ and the release store).
         std::lock_guard<std::mutex> lock(mutex_);
         if (!timing_) {
             return std::nullopt;
