@@ -991,6 +991,9 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
     const auto io_timeout = std::chrono::milliseconds(
         GetPositiveEnvOrDefault("MC_NOF_IO_TIMEOUT_MS", 60000));
     const bool debug_enabled = IsSpdkNofDebugEnabled();
+#if defined(USE_NOF_URMA) && defined(SPDK_NVME_URMA_PARENT_TRACE)
+    const bool parent_trace_enabled = IsTruthyEnv(std::getenv("MC_NOF_PARENT_STAGE_TRACE"));
+#endif
     auto& task_queue = task_queue_[work_idx];
     auto& queue_cv = queue_cv_[work_idx];
     auto& queue_mutex = queue_mutex_[work_idx];
@@ -1214,21 +1217,37 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
                         // Modified By Yida (v3): GPU Direct——CUDA buffer 走
                         // ext I/O 携带 memory domain（domain 指向 cuda:
                         // mooncake:<id>，SPDK URMA 侧据此做设备内存注册）；
-                        // host buffer 保持 io_opts=nullptr（经典 read/write，
-                        // 按 HOST 注册，行为与改造前一致）。
+                        // Sampled host READs carry only trace identity in ext opts.
                         const bool is_cuda_io =
                             task->buffer_info.type == NofMemoryType::kCuda;
-                        if (is_cuda_io) {
+                        bool use_ext_opts = is_cuda_io;
+#ifdef SPDK_NVME_URMA_PARENT_TRACE
+                        const bool trace_child = parent_trace_enabled &&
+                            task->op == kSpdkNofOpRead && task->timing &&
+                            task->timing->vsegment_op_id && task->state->trace_id() &&
+                            mooncake::logging::ShouldSampleHiFreqLog(task->state->trace_id());
+                        use_ext_opts = use_ext_opts || trace_child;
+#endif
+                        if (use_ext_opts) {
                             sub_task->io_opts = {};
                             sub_task->io_opts.size =
                                 sizeof(sub_task->io_opts);
-                            sub_task->io_opts.memory_domain =
-                                task->buffer_info.domain;
+                            if (is_cuda_io) {
+                                sub_task->io_opts.memory_domain = task->buffer_info.domain;
+                            }
+#ifdef SPDK_NVME_URMA_PARENT_TRACE
+                            if (trace_child) {
+                                sub_task->io_opts.urma_parent_trace_id = task->state->trace_id();
+                                sub_task->io_opts.urma_vsegment_op_id = task->timing->vsegment_op_id;
+                                sub_task->io_opts.urma_child_index = task->timing->vsegment_child_index;
+                                sub_task->io_opts.urma_sub_io_index = sub_task->sub_io_index;
+                            }
+#endif
                         }
                         int ret = SpdkWrapper::GetInstance().SubmitRequestOnLane(
                             task->io_lane, submit_ptr, submit_lba,
                             submit_lba_count, task->op, nvmf_io_complete,
-                            sub_task, is_cuda_io ? &sub_task->io_opts : nullptr);
+                            sub_task, use_ext_opts ? &sub_task->io_opts : nullptr);
 #else
                         int ret = SpdkWrapper::GetInstance().SubmitRequestOnLane(
                             task->io_lane, submit_ptr, submit_lba,
