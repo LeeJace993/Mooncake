@@ -264,7 +264,8 @@ class MemcpyOperationState : public OperationState {
 // (12 readers + writers + NoF workers + RPC/offload threads share 16 logical
 // CPUs). Spinning there competes with the NoF worker that must publish the
 // completion, so busy polling is opt-in for low-load clients:
-//   MC_NOF_POLL_USE_CV=0  enables the busy-poll path (default: CV)
+//   MC_NOF_POLL_BUSY=1    enables the busy-poll path (default: CV)
+//   MC_NOF_POLL_USE_CV=0  same, kept for the review's A/B switch
 //   MC_NOF_POLL_SPIN_US   default 50; spin budget per round
 //   MC_NOF_POLL_SLEEP_US  default 0; 0 = cv_.wait, >0 = cv_.wait_for
 //
@@ -300,14 +301,30 @@ inline int64_t NofPollSleepUs() {
     return v;
 }
 
+inline bool NofPollTruthy(const char* raw) {
+    std::string s(raw);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+
+inline bool NofPollCvEnabled(const char* raw) {
+    std::string s(raw);
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return !(s == "0" || s == "false" || s == "no" || s == "off");
+}
+
 inline bool NofPollUseCv() {
     static const bool v = []() -> bool {
-        const char* raw = std::getenv("MC_NOF_POLL_USE_CV");
-        if (raw == nullptr || *raw == '\0') return true;  // default: CV
-        std::string s(raw);
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-        return !(s == "0" || s == "false" || s == "no" || s == "off");
+        // Positive opt-in alias, recommended for deployments.
+        const char* busy = std::getenv("MC_NOF_POLL_BUSY");
+        if (busy != nullptr && *busy != '\0') return !NofPollTruthy(busy);
+        // Review A/B switch: 1/true = CV, 0/false = busy. Unknown values fall
+        // back to CV.
+        const char* cv = std::getenv("MC_NOF_POLL_USE_CV");
+        if (cv != nullptr && *cv != '\0') return NofPollCvEnabled(cv);
+        return true;  // default: CV
     }();
     return v;
 }
