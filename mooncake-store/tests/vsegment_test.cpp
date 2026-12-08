@@ -2913,6 +2913,7 @@ TEST(VSegmentIntegrationTest, NoFBatchEvictReleasesVSegmentLogicalRange) {
     ASSERT_FALSE(overflow.empty());
 
     const std::string partition_id = std::to_string(slot);
+    const UUID segment_id = generate_uuid();
     PartitionPhysicalQuotaSnapshot quota;
     quota.config_generation = 1;
     quota.default_profile = "default";
@@ -2922,7 +2923,10 @@ TEST(VSegmentIntegrationTest, NoFBatchEvictReleasesVSegmentLogicalRange) {
     profile.member_extent_size = 256;
     profile.stripe_size = 64;
     quota.profile_specs = {profile};
-    quota.quotas = {{partition_id, "default", "nof", {{"segment-a", 0, 256}}}};
+    quota.quotas = {{partition_id,
+                     "default",
+                     "nof",
+                     {{UuidToString(segment_id), 0, 256}}}};
     auto vsegments = std::make_shared<VSegmentService>(quota);
     ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
               ErrorCode::OK);
@@ -2931,9 +2935,20 @@ TEST(VSegmentIntegrationTest, NoFBatchEvictReleasesVSegmentLogicalRange) {
     config.default_kv_lease_ttl = 50;
     MasterService master(config);
     master.SetVSegmentService(vsegments);
+    const UUID client = generate_uuid();
+    // TryVSegmentPutStart must resolve every vsegment member through the
+    // master's segment manager; a literal "segment-a" is not a UUID and
+    // resolves to zero members, which trips the invariant abort. Mount a
+    // real segment with a generated UUID, as the layout tests do.
+    Segment mounted;
+    mounted.id = segment_id;
+    mounted.name = "nof215-seg";
+    mounted.base = 0x400000;
+    mounted.size = 1 << 20;
+    mounted.te_endpoint = "10.0.0.1:12345";
+    ASSERT_TRUE(master.MountSegment(mounted, client).has_value());
     ReplicateConfig replicas;
     replicas.replica_num = 1;
-    const UUID client = generate_uuid();
 
     auto start = [&](const std::string& key) {
         tl::expected<std::optional<PutStartResult>, ErrorCode> started;
