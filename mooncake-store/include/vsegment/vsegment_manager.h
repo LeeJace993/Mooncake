@@ -4,6 +4,7 @@
 #include <memory>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -232,6 +233,9 @@ class VSegmentManager {
         std::string* detail = nullptr,
         const std::vector<PendingReservation>& pending_reservations = {});
     bool FindView(const std::string& vsegment_id, VSegmentView* view) const;
+    // Profile a live/known vsegment belongs to; nullopt when unknown.
+    std::optional<std::string> ProfileNameOf(
+        const std::string& vsegment_id) const;
     ErrorCode ValidateFileWrite(const FileSegmentWriteRange& range) const;
     VSegmentManagerStats Stats() const;
     // 注入运行时坏端点排除集提供者（te_endpoint 与 segment_name 双形式）。

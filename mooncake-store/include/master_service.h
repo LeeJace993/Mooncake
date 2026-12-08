@@ -1713,6 +1713,8 @@ class MasterService {
     void ReleaseVSegmentReplicaState(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn);
+    // True when the replica is a vsegment on a NoF-medium profile.
+    bool IsNoFVSegmentReplica(const Replica& replica) const;
     size_t EraseReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn);

@@ -151,6 +151,39 @@ std::shared_ptr<VSegmentManager> VSegmentService::FindPartition(
     return found == partitions_.end() ? nullptr : found->second;
 }
 
+bool VSegmentService::IsNoFProfile(const std::string& profile_name) const {
+    const auto& name =
+        profile_name.empty() ? quota_snapshot_.default_profile : profile_name;
+    for (const auto& profile : quota_snapshot_.profile_specs) {
+        if (profile.name == name) return profile.required_medium == "nof";
+    }
+    return false;
+}
+
+bool VSegmentService::IsNoFVSegment(const std::string& partition_id,
+                                    const std::string& vsegment_id) {
+    if (partition_id.empty() || vsegment_id.empty()) return false;
+    auto manager = FindPartition(partition_id);
+    if (!manager) return false;
+    auto profile_name = manager->ProfileNameOf(vsegment_id);
+    if (!profile_name.has_value()) return false;
+    return IsNoFProfile(*profile_name);
+}
+
+bool VSegmentService::IsLengthWithinProfileCapacity(
+    const std::string& profile_name, uint64_t length) const {
+    const auto& name =
+        profile_name.empty() ? quota_snapshot_.default_profile : profile_name;
+    for (const auto& profile : quota_snapshot_.profile_specs) {
+        if (profile.name != name) continue;
+        if (profile.member_count == 0 || profile.member_extent_size == 0)
+            return false;
+        return length > 0 &&
+               length <= profile.member_extent_size * profile.member_count;
+    }
+    return false;
+}
+
 void VSegmentService::SetExcludedSegmentsProvider(
     std::function<std::set<std::string>()> provider) {
     std::vector<std::shared_ptr<VSegmentManager>> managers;

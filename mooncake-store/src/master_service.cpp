@@ -2,6 +2,7 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <chrono>
@@ -1032,7 +1033,40 @@ MasterService::TryVSegmentPutStart(
         partition_id, operation_ids, slice_length,
         config.vsegment_profile_name);
     pt_reserve.End(reservations ? 0 : -1);
-    if (!reservations) return tl::make_unexpected(reservations.error());
+    if (!reservations) {
+        const auto error = reservations.error();
+        // A full vsegment needs the same background reclaim as a full memory
+        // pool. Exclude the permanent "object larger than one vsegment" error
+        // so a single oversized Put cannot trigger pointless eviction.
+        if ((error == ErrorCode::NO_AVAILABLE_HANDLE ||
+             error == ErrorCode::VSEGMENT_STATIC_QUOTA_INSUFFICIENT) &&
+            vsegment_service_->IsLengthWithinProfileCapacity(
+                config.vsegment_profile_name, slice_length)) {
+            if (vsegment_service_->IsNoFProfile(
+                    config.vsegment_profile_name)) {
+                if (!need_nof_eviction_.exchange(true,
+                                                 std::memory_order_relaxed)) {
+                    LOG(INFO) << "VSegment NoF full: partition="
+                              << partition_id << ", profile="
+                              << (config.vsegment_profile_name.empty()
+                                      ? "<default>"
+                                      : config.vsegment_profile_name)
+                              << ", error=" << toString(error)
+                              << ", scheduling NoF eviction";
+                }
+            } else if (!need_mem_eviction_.exchange(
+                           true, std::memory_order_relaxed)) {
+                LOG(INFO) << "VSegment memory full: partition=" << partition_id
+                          << ", profile="
+                          << (config.vsegment_profile_name.empty()
+                                  ? "<default>"
+                                  : config.vsegment_profile_name)
+                          << ", error=" << toString(error)
+                          << ", scheduling memory eviction";
+            }
+        }
+        return tl::make_unexpected(error);
+    }
 
     const uint64_t quota_charge =
         RequestedMemoryQuotaCharge(slice_length, config);
@@ -5915,6 +5949,13 @@ void MasterService::ReleaseVSegmentReplicaState(
                            << ", error=" << toString(result);
             }
         });
+}
+
+bool MasterService::IsNoFVSegmentReplica(const Replica& replica) const {
+    if (!vsegment_service_ || !replica.is_vsegment_replica()) return false;
+    const auto& descriptor = replica.get_vsegment_descriptor();
+    return vsegment_service_->IsNoFVSegment(descriptor.partition_id,
+                                            descriptor.vsegment_id);
 }
 
 size_t MasterService::EraseReplicasWithCacheTotalAccounting(
@@ -15026,9 +15067,9 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     long object_count = 0;
     uint64_t total_freed_size = 0;
 
-    auto is_evictable_nof_replica = [](const Replica& replica) {
-        return replica.is_nof_replica() && replica.is_completed() &&
-               replica.get_refcnt() == 0;
+    auto is_evictable_nof_media = [this](const Replica& replica) {
+        return (replica.is_nof_replica() || IsNoFVSegmentReplica(replica)) &&
+               replica.is_completed() && replica.get_refcnt() == 0;
     };
 
     size_t start_idx = randomIndex(metadata_shards_.size());
@@ -15063,7 +15104,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
                 // Probe: any NoF replicas eligible for eviction?
                 const bool has_evictable_nof =
-                    metadata.HasReplica(is_evictable_nof_replica);
+                    metadata.HasReplica(is_evictable_nof_media);
                 if (!has_evictable_nof) {
                     ++it;
                     continue;
@@ -15073,7 +15114,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                 // Skip the key on persist failure.
                 if (enable_oplog_ && ordered_oplog_writer_) {
                     auto remaining = BuildRemainingReplicaDescriptors(
-                        metadata, is_evictable_nof_replica);
+                        metadata, is_evictable_nof_media);
                     if (enable_oplog_) {
                         auto reservation = ReserveBatchOpLogSlot();
                         if (!reservation) {
@@ -15088,7 +15129,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                         }
                         std::vector<ReplicaID> removed_ids;
                         metadata.VisitReplicas(
-                            is_evictable_nof_replica,
+                            is_evictable_nof_media,
                             [&removed_ids](Replica& replica) {
                                 removed_ids.push_back(replica.id());
                                 replica.mark_removed();
@@ -15164,8 +15205,10 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     }
                 }
 
-                const size_t erased =
-                    metadata.EraseReplicas(is_evictable_nof_replica);
+                // Release the vsegment logical range before dropping the
+                // replica; plain NoF replicas are unaffected by this path.
+                const size_t erased = EraseReplicasWithCacheTotalAccounting(
+                    metadata, is_evictable_nof_media);
                 if (erased == 0) {
                     ++it;
                     continue;
@@ -15193,6 +15236,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
     if (evicted_count > 0) {
         need_nof_eviction_ = false;
+        if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
         MasterMetricManager::instance().inc_eviction_success(evicted_count,
                                                              total_freed_size);
         MasterMetricManager::instance().inc_nof_eviction_success(
@@ -15205,7 +15249,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         MasterMetricManager::instance().inc_nof_eviction_fail();
     }
 
-    VLOG(1) << "action=evict_nof_replicas"
+    VLOG(1) << "action=evict_nof_media"
             << ", evicted_count=" << evicted_count
             << ", total_freed_size=" << total_freed_size;
 

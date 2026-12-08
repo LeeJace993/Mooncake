@@ -2295,6 +2295,27 @@ TEST(VSegmentServiceTest, PartitionIndexDeduplicatesProfiles) {
     EXPECT_FALSE(service.HasPartitionQuota("missing"));
 }
 
+TEST(VSegmentServiceTest, ResolvesNoFProfileAndVSegmentCapacity) {
+    PartitionPhysicalQuotaSnapshot quota;
+    quota.config_generation = 1;
+    quota.default_profile = "default";
+    auto nof = Profile();
+    nof.required_medium = "nof";
+    auto dram = Profile();
+    dram.name = "dram";
+    quota.profile_specs = {nof, dram};
+
+    VSegmentService service(quota);
+    EXPECT_TRUE(service.IsNoFProfile("default"));
+    EXPECT_TRUE(service.IsNoFProfile(""));
+    EXPECT_FALSE(service.IsNoFProfile("dram"));
+    EXPECT_FALSE(service.IsNoFProfile("missing"));
+    EXPECT_TRUE(service.IsLengthWithinProfileCapacity("default", 512));
+    EXPECT_FALSE(service.IsLengthWithinProfileCapacity("default", 513));
+    EXPECT_FALSE(service.IsLengthWithinProfileCapacity("missing", 1));
+    EXPECT_FALSE(service.IsNoFVSegment("missing", "vsegment"));
+}
+
 TEST(VSegmentServiceTest, OwnsPartitionPutAndViewLifecycle) {
     PartitionPhysicalQuotaSnapshot snapshot;
     snapshot.config_generation = 1;
@@ -2871,6 +2892,87 @@ TEST(VSegmentIntegrationTest, OrdinaryPutReturnsAndCommitsVSegmentReplica) {
     ASSERT_TRUE(loaded.has_value());
     ASSERT_EQ(loaded->replicas.size(), 1u);
     EXPECT_TRUE(loaded->replicas.front().is_vsegment_replica());
+}
+
+TEST(VSegmentIntegrationTest, NoFBatchEvictReleasesVSegmentLogicalRange) {
+    const auto& tenant = TenantId::Default();
+    std::vector<std::string> keys;
+    uint16_t slot = 0;
+    for (int i = 0; keys.size() < 4 && i < 200000; ++i) {
+        auto key = "nof-vseg-evict-" + std::to_string(i);
+        const auto candidate = cvm::KeySlot(tenant, key);
+        if (keys.empty()) slot = candidate;
+        if (candidate == slot) keys.push_back(std::move(key));
+    }
+    ASSERT_EQ(keys.size(), 4u);
+    std::string overflow;
+    for (int i = 0; overflow.empty() && i < 200000; ++i) {
+        auto key = "nof-vseg-evict-overflow-" + std::to_string(i);
+        if (cvm::KeySlot(tenant, key) == slot) overflow = std::move(key);
+    }
+    ASSERT_FALSE(overflow.empty());
+
+    const std::string partition_id = std::to_string(slot);
+    PartitionPhysicalQuotaSnapshot quota;
+    quota.config_generation = 1;
+    quota.default_profile = "default";
+    auto profile = Profile();
+    profile.required_medium = "nof";
+    profile.member_count = 1;
+    profile.member_extent_size = 256;
+    profile.stripe_size = 64;
+    quota.profile_specs = {profile};
+    quota.quotas = {{partition_id, "default", "nof", {{"segment-a", 0, 256}}}};
+    auto vsegments = std::make_shared<VSegmentService>(quota);
+    ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
+              ErrorCode::OK);
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 50;
+    MasterService master(config);
+    master.SetVSegmentService(vsegments);
+    ReplicateConfig replicas;
+    replicas.replica_num = 1;
+    const UUID client = generate_uuid();
+
+    auto start = [&](const std::string& key) {
+        tl::expected<std::optional<PutStartResult>, ErrorCode> started;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            started =
+                master.TryVSegmentPutStart(client, key, tenant, 64, replicas);
+            if (started && started->has_value()) break;
+            if (!started && started.error() != ErrorCode::VSEGMENT_CREATING)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return started;
+    };
+
+    for (const auto& key : keys) {
+        auto started = start(key);
+        ASSERT_TRUE(started.has_value());
+        ASSERT_TRUE(started->has_value());
+        ObjectMeta object{key, std::nullopt};
+        ASSERT_TRUE(master.PutEnd(client, object, tenant, ReplicaType::MEMORY,
+                                  (**started).operation_id));
+    }
+
+    // Four 64B objects fill the only 256B vsegment; there is no physical
+    // quota left to create another one. The exact error may be
+    // NO_AVAILABLE_HANDLE, VSEGMENT_STATIC_QUOTA_INSUFFICIENT, or a
+    // transient VSEGMENT_CREATING while the failed creation settles.
+    auto full = start(overflow);
+    ASSERT_FALSE(full.has_value());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    master.RunNoFBatchEvictForTesting(/*evict_ratio_target=*/0.25,
+                                      /*evict_ratio_lowerbound=*/0.25);
+
+    // Eviction must release the vsegment logical range, not only the metadata
+    // replica; otherwise the retry below has no space again.
+    auto retry = start(overflow);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_TRUE(retry->has_value());
 }
 
 TEST(VSegmentLayoutMasterTest, BatchAndSingleResponsesCarryResolvedLayouts) {
