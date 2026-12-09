@@ -15293,6 +15293,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         // next cycle retries instead of waiting for another failed Put.
         need_nof_eviction_ = true;
         if (evicted_count > 0) {
+            if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
             MasterMetricManager::instance().inc_eviction_success(
                 evicted_count, total_freed_size);
             MasterMetricManager::instance().inc_nof_eviction_success(
