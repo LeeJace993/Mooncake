@@ -1219,6 +1219,9 @@ class MasterService {
     void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
+    // Global NoF bytes used for eviction-target sizing: physical NoF
+    // allocations plus NoF-medium vsegment logical usage.
+    uint64_t CurrentNoFUsedBytesForEviction();
     struct TenantQuotaEvictionResult {
         uint64_t freed_bytes{0};
         uint64_t evicted_objects{0};
@@ -2072,6 +2075,15 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+
+    // NoF eviction burst state. A failed-Put trigger should free a bounded
+    // amount (a ratio of the global NoF usage), not re-apply the ratio to the
+    // shrinking pool on every OpLog-backpressure retry.
+    std::mutex nof_eviction_burst_mutex_;
+    uint64_t nof_eviction_burst_target_bytes_{0};
+    uint64_t nof_eviction_burst_lower_bytes_{0};
+    uint64_t nof_eviction_burst_freed_bytes_{0};
+    uint64_t nof_eviction_burst_used_bytes_{0};
 
     // Eviction thread related members
     std::thread eviction_thread_;

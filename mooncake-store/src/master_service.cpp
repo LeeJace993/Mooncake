@@ -15056,6 +15056,20 @@ void MasterService::BatchEvict(double evict_ratio_target,
     pt_evict.End(0);
 }
 
+uint64_t MasterService::CurrentNoFUsedBytesForEviction() {
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t capacity = metrics.get_total_nof_capacity();
+    const double ratio = metrics.get_global_nof_used_ratio();
+    uint64_t used = 0;
+    if (capacity > 0 && ratio > 0.0) {
+        used = static_cast<uint64_t>(ratio * static_cast<double>(capacity));
+    }
+    // The physical NoF allocation gauge does not include NoF-medium vsegment
+    // logical usage; add it so vsegment pools size their burst correctly.
+    used += vsegment::VSegmentMetrics::Instance().nof_logical_used_bytes();
+    return used;
+}
+
 void MasterService::NoFBatchEvict(double evict_ratio_target,
                                   double evict_ratio_lowerbound) {
     SpDiag::PerfPoint pt_nof_evict(PerfKey::MASTER_BG_NOF_BATCH_EVICT,
@@ -15068,6 +15082,46 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                       << evict_ratio_lowerbound << ", error=invalid_params";
         evict_ratio_lowerbound = evict_ratio_target;
     }
+
+    // A single failed-Put trigger owns one burst target: a ratio of the
+    // global NoF used bytes. OpLog backpressure may split the burst across
+    // many batches; the remaining target must persist so a retry cannot
+    // re-apply the ratio to the shrinking pool and drain it.
+    const bool triggered =
+        need_nof_eviction_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> burst_lock(nof_eviction_burst_mutex_);
+    if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
+    const uint64_t nof_used_bytes = CurrentNoFUsedBytesForEviction();
+    auto reset_burst = [this]() {
+        nof_eviction_burst_target_bytes_ = 0;
+        nof_eviction_burst_lower_bytes_ = 0;
+        nof_eviction_burst_freed_bytes_ = 0;
+        nof_eviction_burst_used_bytes_ = 0;
+    };
+    if (nof_eviction_burst_target_bytes_ == 0 ||
+        nof_eviction_burst_freed_bytes_ >=
+            nof_eviction_burst_target_bytes_) {
+        reset_burst();
+        if (nof_used_bytes > 0) {
+            nof_eviction_burst_used_bytes_ = nof_used_bytes;
+            nof_eviction_burst_target_bytes_ = static_cast<uint64_t>(
+                std::ceil(nof_used_bytes * evict_ratio_target));
+            nof_eviction_burst_lower_bytes_ = static_cast<uint64_t>(
+                std::ceil(nof_used_bytes * evict_ratio_lowerbound));
+            if (nof_eviction_burst_target_bytes_ == 0) {
+                nof_eviction_burst_target_bytes_ = 1;
+            }
+        }
+    }
+    const bool byte_budget_mode = nof_eviction_burst_target_bytes_ != 0;
+    const uint64_t burst_remaining_bytes =
+        byte_budget_mode
+            ? (nof_eviction_burst_freed_bytes_ >=
+                       nof_eviction_burst_target_bytes_
+                   ? 0
+                   : nof_eviction_burst_target_bytes_ -
+                         nof_eviction_burst_freed_bytes_)
+            : 0;
 
     const auto started_at = std::chrono::steady_clock::now();
     auto now = std::chrono::system_clock::now();
@@ -15159,21 +15213,23 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         ++scanned_shards;
     }
 
-    const long target_num =
+    const long fallback_target_num =
         static_cast<long>(std::ceil(evictable_base * evict_ratio_target));
-    const long lower_num =
+    const long fallback_lower_num =
         static_cast<long>(std::ceil(evictable_base * evict_ratio_lowerbound));
 
     struct EvictPassResult {
         long evicted = 0;
+        uint64_t freed_bytes = 0;
         bool stop_cycle = false;
     };
     auto evict_candidates = [&](const std::vector<NoFCandidate>& candidates,
-                                long limit,
+                                long key_limit, uint64_t byte_limit,
                                 bool allow_soft_pinned) -> EvictPassResult {
         EvictPassResult result;
         for (const auto& candidate : candidates) {
-            if (result.evicted >= limit) break;
+            if (result.evicted >= key_limit) break;
+            if (result.freed_bytes >= byte_limit) break;
             MetadataShardAccessorRW shard(this, candidate.shard_idx);
             auto tenant_it = shard->tenants.find(candidate.tenant_id);
             if (tenant_it == shard->tenants.end()) continue;
@@ -15242,7 +15298,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                                  << ", skipping eviction";
                     continue;
                 }
-                total_freed_size += metadata.size * removed_count;
+                result.freed_bytes += metadata.size * removed_count;
                 ++result.evicted;
                 continue;
             }
@@ -15252,7 +15308,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             const size_t erased = EraseReplicasWithCacheTotalAccounting(
                 metadata, is_evictable_nof_media);
             if (erased == 0) continue;
-            total_freed_size += metadata.size * erased;
+            result.freed_bytes += metadata.size * erased;
             ++result.evicted;
             PublishKvRemovedAfterEvict(candidate.key, metadata.size * erased,
                                        "disk", metadata, candidate.tenant_id);
@@ -15270,49 +15326,104 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     std::sort(no_soft_candidates.begin(), no_soft_candidates.end(),
               older_first);
     bool stop_cycle = false;
-    if (target_num > 0 && !no_soft_candidates.empty()) {
-        auto pass = evict_candidates(no_soft_candidates, target_num,
-                                     /*allow_soft_pinned=*/false);
-        evicted_count += pass.evicted;
-        stop_cycle = pass.stop_cycle;
-    }
-
-    // Pass 2: top up to the lower bound with soft-pinned candidates when the
-    // configuration allows it.
-    if (!stop_cycle && allow_evict_soft_pinned_objects_ &&
-        evicted_count < lower_num && !soft_candidates.empty()) {
-        std::sort(soft_candidates.begin(), soft_candidates.end(), older_first);
-        auto pass = evict_candidates(soft_candidates, lower_num - evicted_count,
-                                     /*allow_soft_pinned=*/true);
-        evicted_count += pass.evicted;
-        stop_cycle = pass.stop_cycle;
-    }
-
-    if (stop_cycle) {
-        // OpLog reservation backpressure is transient; keep the flag so the
-        // next cycle retries instead of waiting for another failed Put.
-        need_nof_eviction_ = true;
-        if (evicted_count > 0) {
-            if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
-            MasterMetricManager::instance().inc_eviction_success(
-                evicted_count, total_freed_size);
-            MasterMetricManager::instance().inc_nof_eviction_success(
-                evicted_count, total_freed_size);
-        } else {
-            MasterMetricManager::instance().inc_eviction_fail();
-            MasterMetricManager::instance().inc_nof_eviction_fail();
+    if (byte_budget_mode) {
+        uint64_t remaining_bytes = burst_remaining_bytes;
+        if (remaining_bytes > 0 && !no_soft_candidates.empty()) {
+            auto pass = evict_candidates(
+                no_soft_candidates, std::numeric_limits<long>::max(),
+                remaining_bytes, /*allow_soft_pinned=*/false);
+            evicted_count += pass.evicted;
+            total_freed_size += pass.freed_bytes;
+            remaining_bytes =
+                remaining_bytes > pass.freed_bytes
+                    ? remaining_bytes - pass.freed_bytes
+                    : 0;
+            stop_cycle = pass.stop_cycle;
         }
-    } else if (evicted_count > 0) {
-        need_nof_eviction_ = false;
+        if (!stop_cycle && allow_evict_soft_pinned_objects_ &&
+            nof_eviction_burst_freed_bytes_ + total_freed_size <
+                nof_eviction_burst_lower_bytes_ &&
+            !soft_candidates.empty()) {
+            std::sort(soft_candidates.begin(), soft_candidates.end(),
+                      older_first);
+            auto pass = evict_candidates(
+                soft_candidates, std::numeric_limits<long>::max(),
+                remaining_bytes, /*allow_soft_pinned=*/true);
+            evicted_count += pass.evicted;
+            total_freed_size += pass.freed_bytes;
+            stop_cycle = pass.stop_cycle;
+        }
+    } else {
+        // Legacy fallback when no NoF usage gauge is available (unit tests or
+        // plain NoF without metrics): one bounded key-count cycle.
+        if (fallback_target_num > 0 && !no_soft_candidates.empty()) {
+            auto pass = evict_candidates(
+                no_soft_candidates, fallback_target_num,
+                std::numeric_limits<uint64_t>::max(),
+                /*allow_soft_pinned=*/false);
+            evicted_count += pass.evicted;
+            total_freed_size += pass.freed_bytes;
+            stop_cycle = pass.stop_cycle;
+        }
+        if (!stop_cycle && allow_evict_soft_pinned_objects_ &&
+            evicted_count < fallback_lower_num && !soft_candidates.empty()) {
+            std::sort(soft_candidates.begin(), soft_candidates.end(),
+                      older_first);
+            auto pass = evict_candidates(
+                soft_candidates, fallback_lower_num - evicted_count,
+                std::numeric_limits<uint64_t>::max(),
+                /*allow_soft_pinned=*/true);
+            evicted_count += pass.evicted;
+            total_freed_size += pass.freed_bytes;
+            stop_cycle = pass.stop_cycle;
+        }
+    }
+
+    bool burst_target_reached = false;
+    if (byte_budget_mode) {
+        nof_eviction_burst_freed_bytes_ += total_freed_size;
+        burst_target_reached =
+            nof_eviction_burst_freed_bytes_ >= nof_eviction_burst_target_bytes_;
+    }
+    const uint64_t burst_used_final = nof_eviction_burst_used_bytes_;
+    const uint64_t burst_target_final = nof_eviction_burst_target_bytes_;
+    const uint64_t burst_lower_final = nof_eviction_burst_lower_bytes_;
+    const uint64_t burst_freed_final = nof_eviction_burst_freed_bytes_;
+    const uint64_t burst_remaining_final =
+        byte_budget_mode && burst_target_final > burst_freed_final
+            ? burst_target_final - burst_freed_final
+            : 0;
+
+    if (byte_budget_mode) {
+        if (burst_target_reached) {
+            need_nof_eviction_ = false;
+            reset_burst();
+        } else if (evicted_count > 0 || stop_cycle) {
+            // Partial progress or backpressure: keep the same target and let
+            // the next cycle continue; a retry must not become a new burst.
+            need_nof_eviction_ = true;
+        } else if (evictable_base == 0) {
+            need_nof_eviction_ = false;
+            reset_burst();
+        } else {
+            need_nof_eviction_ = triggered;
+        }
+    } else {
+        // Legacy behavior: one bounded cycle clears the trigger on progress.
+        if (evicted_count > 0) {
+            need_nof_eviction_ = false;
+        } else if (evictable_base == 0) {
+            need_nof_eviction_ = false;
+        }
+    }
+
+    if (evicted_count > 0) {
         if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
         MasterMetricManager::instance().inc_eviction_success(evicted_count,
                                                              total_freed_size);
         MasterMetricManager::instance().inc_nof_eviction_success(
             evicted_count, total_freed_size);
     } else {
-        if (evictable_base == 0) {
-            need_nof_eviction_ = false;
-        }
         MasterMetricManager::instance().inc_eviction_fail();
         MasterMetricManager::instance().inc_nof_eviction_fail();
     }
@@ -15329,8 +15440,12 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             << ", evictable_base=" << evictable_base
             << ", candidates="
             << (no_soft_candidates.size() + soft_candidates.size())
-            << ", target_num=" << target_num
-            << ", lower_num=" << lower_num
+            << ", used_bytes=" << burst_used_final
+            << ", burst_target_bytes=" << burst_target_final
+            << ", burst_lower_bytes=" << burst_lower_final
+            << ", burst_freed_bytes=" << burst_freed_final
+            << ", remaining_bytes=" << burst_remaining_final
+            << ", stop_cycle=" << (stop_cycle ? 1 : 0)
             << ", elapsed_us=" << elapsed_us;
 
     pt_nof_evict.End(0);
