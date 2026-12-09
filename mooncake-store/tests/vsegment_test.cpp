@@ -2990,6 +2990,287 @@ TEST(VSegmentIntegrationTest, NoFBatchEvictReleasesVSegmentLogicalRange) {
     EXPECT_TRUE(retry->has_value());
 }
 
+TEST(VSegmentIntegrationTest, NoFBatchEvictEvictsOldestExpiredFirst) {
+    const auto& tenant = TenantId::Default();
+    std::vector<std::string> keys;
+    uint16_t slot = 0;
+    for (int i = 0; keys.size() < 4 && i < 200000; ++i) {
+        auto key = "nof-vseg-order-" + std::to_string(i);
+        const auto candidate = cvm::KeySlot(tenant, key);
+        if (keys.empty()) slot = candidate;
+        if (candidate == slot) keys.push_back(std::move(key));
+    }
+    ASSERT_EQ(keys.size(), 4u);
+
+    const std::string partition_id = std::to_string(slot);
+    const UUID segment_id = generate_uuid();
+    PartitionPhysicalQuotaSnapshot quota;
+    quota.config_generation = 1;
+    quota.default_profile = "default";
+    auto profile = Profile();
+    profile.required_medium = "nof";
+    profile.member_count = 1;
+    profile.member_extent_size = 512;
+    profile.stripe_size = 64;
+    quota.profile_specs = {profile};
+    quota.quotas = {{partition_id,
+                     "default",
+                     "nof",
+                     {{UuidToString(segment_id), 0, 512}}}};
+    auto vsegments = std::make_shared<VSegmentService>(quota);
+    ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
+              ErrorCode::OK);
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 50;
+    MasterService master(config);
+    master.SetVSegmentService(vsegments);
+    const UUID client = generate_uuid();
+    Segment mounted;
+    mounted.id = segment_id;
+    mounted.name = "nof-v2-order-seg";
+    mounted.base = 0x400000;
+    mounted.size = 1 << 20;
+    mounted.te_endpoint = "10.0.0.1:12345";
+    ASSERT_TRUE(master.MountSegment(mounted, client).has_value());
+    ReplicateConfig replicas;
+    replicas.replica_num = 1;
+
+    auto start = [&](const std::string& key) {
+        tl::expected<std::optional<PutStartResult>, ErrorCode> started;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            started =
+                master.TryVSegmentPutStart(client, key, tenant, 64, replicas);
+            if (started && started->has_value()) break;
+            if (!started && started.error() != ErrorCode::VSEGMENT_CREATING)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return started;
+    };
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto started = start(keys[i]);
+        ASSERT_TRUE(started.has_value());
+        ASSERT_TRUE(started->has_value());
+        ObjectMeta object{keys[i], std::nullopt};
+        ASSERT_TRUE(master.PutEnd(client, object, tenant, ReplicaType::MEMORY,
+                                  (**started).operation_id));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    // All four leases are expired; a 25% target on four evictable objects
+    // evicts exactly one, and it must be the oldest (keys[0]).
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    master.RunNoFBatchEvictForTesting(/*evict_ratio_target=*/0.25,
+                                      /*evict_ratio_lowerbound=*/0.25);
+
+    EXPECT_FALSE(master.GetReplicaList(keys[0], tenant).has_value());
+    EXPECT_TRUE(master.GetReplicaList(keys[1], tenant).has_value());
+    EXPECT_TRUE(master.GetReplicaList(keys[2], tenant).has_value());
+    EXPECT_TRUE(master.GetReplicaList(keys[3], tenant).has_value());
+}
+
+TEST(VSegmentIntegrationTest, NoFBatchEvictUsesEvictableBase) {
+    const auto& tenant = TenantId::Default();
+    std::vector<std::string> keys;
+    uint16_t slot = 0;
+    for (int i = 0; keys.size() < 8 && i < 400000; ++i) {
+        auto key = "nof-vseg-base-" + std::to_string(i);
+        const auto candidate = cvm::KeySlot(tenant, key);
+        if (keys.empty()) slot = candidate;
+        if (candidate == slot) keys.push_back(std::move(key));
+    }
+    ASSERT_EQ(keys.size(), 8u);
+
+    const std::string partition_id = std::to_string(slot);
+    const UUID nof_segment_id = generate_uuid();
+    const UUID dram_segment_a = generate_uuid();
+    const UUID dram_segment_b = generate_uuid();
+
+    auto nof_profile = Profile();
+    nof_profile.name = "nof";
+    nof_profile.required_medium = "nof";
+    nof_profile.member_count = 1;
+    nof_profile.member_extent_size = 512;
+    nof_profile.stripe_size = 64;
+
+    PartitionPhysicalQuotaSnapshot quota;
+    quota.config_generation = 1;
+    quota.default_profile = "default";
+    quota.profile_specs = {Profile(), nof_profile};
+    quota.quotas = {
+        {partition_id,
+         "default",
+         "DRAM",
+         {{UuidToString(dram_segment_a), 0, 512},
+          {UuidToString(dram_segment_b), 0, 512}}},
+        {partition_id,
+         "nof",
+         "nof",
+         {{UuidToString(nof_segment_id), 0, 512}}}};
+    auto vsegments = std::make_shared<VSegmentService>(quota);
+    ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
+              ErrorCode::OK);
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 50;
+    MasterService master(config);
+    master.SetVSegmentService(vsegments);
+    const UUID client = generate_uuid();
+
+    auto mount = [&](const UUID& id, const std::string& name, uint64_t base,
+                     const std::string& endpoint) {
+        Segment segment;
+        segment.id = id;
+        segment.name = name;
+        segment.base = base;
+        segment.size = 1 << 20;
+        segment.te_endpoint = endpoint;
+        ASSERT_TRUE(master.MountSegment(segment, client).has_value());
+    };
+    mount(dram_segment_a, "nof-v2-base-dram-a", 0x400000, "10.0.0.1:12345");
+    mount(dram_segment_b, "nof-v2-base-dram-b", 0x500000, "10.0.0.2:12345");
+    mount(nof_segment_id, "nof-v2-base-nof", 0x600000, "10.0.0.3:12345");
+
+    auto start = [&](const std::string& key, ReplicateConfig& replicas) {
+        tl::expected<std::optional<PutStartResult>, ErrorCode> started;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            started =
+                master.TryVSegmentPutStart(client, key, tenant, 64, replicas);
+            if (started && started->has_value()) break;
+            if (!started && started.error() != ErrorCode::VSEGMENT_CREATING)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return started;
+    };
+
+    auto put = [&](const std::string& key, ReplicateConfig& replicas) {
+        auto started = start(key, replicas);
+        ASSERT_TRUE(started.has_value());
+        ASSERT_TRUE(started->has_value());
+        ObjectMeta object{key, std::nullopt};
+        ASSERT_TRUE(master.PutEnd(client, object, tenant, ReplicaType::MEMORY,
+                                  (**started).operation_id));
+    };
+
+    ReplicateConfig dram_replicas;
+    dram_replicas.replica_num = 1;
+    ReplicateConfig nof_replicas;
+    nof_replicas.replica_num = 1;
+    nof_replicas.vsegment_profile_name = "nof";
+
+    for (size_t i = 0; i < 4; ++i) put(keys[i], dram_replicas);
+    for (size_t i = 4; i < 8; ++i) put(keys[i], nof_replicas);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    master.RunNoFBatchEvictForTesting(/*evict_ratio_target=*/0.5,
+                                      /*evict_ratio_lowerbound=*/0.5);
+
+    size_t nof_alive = 0;
+    for (size_t i = 4; i < 8; ++i) {
+        if (master.GetReplicaList(keys[i], tenant).has_value()) ++nof_alive;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(master.GetReplicaList(keys[i], tenant).has_value())
+            << "DRAM vsegment object must not be counted in the NoF base";
+    }
+    EXPECT_EQ(nof_alive, 2u)
+        << "target 0.5 of four NoF-evictable objects evicts two, not four";
+}
+
+TEST(VSegmentIntegrationTest, NoFBatchEvictSoftPinTwoPass) {
+    const auto& tenant = TenantId::Default();
+    std::vector<std::string> keys;
+    uint16_t slot = 0;
+    for (int i = 0; keys.size() < 2 && i < 200000; ++i) {
+        auto key = "nof-vseg-softpin-" + std::to_string(i);
+        const auto candidate = cvm::KeySlot(tenant, key);
+        if (keys.empty()) slot = candidate;
+        if (candidate == slot) keys.push_back(std::move(key));
+    }
+    ASSERT_EQ(keys.size(), 2u);
+
+    auto run_scenario = [&](bool allow_evict_soft_pinned,
+                            bool expect_evicted) {
+        const std::string partition_id = std::to_string(slot);
+        const UUID segment_id = generate_uuid();
+        PartitionPhysicalQuotaSnapshot quota;
+        quota.config_generation = 1;
+        quota.default_profile = "default";
+        auto profile = Profile();
+        profile.required_medium = "nof";
+        profile.member_count = 1;
+        profile.member_extent_size = 512;
+        profile.stripe_size = 64;
+        quota.profile_specs = {profile};
+        quota.quotas = {{partition_id,
+                         "default",
+                         "nof",
+                         {{UuidToString(segment_id), 0, 512}}}};
+        auto vsegments = std::make_shared<VSegmentService>(quota);
+        ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
+                  ErrorCode::OK);
+
+        auto config = MasterServiceConfig::builder()
+                          .set_default_kv_lease_ttl(50)
+                          .set_default_kv_soft_pin_ttl(10000)
+                          .set_allow_evict_soft_pinned_objects(
+                              allow_evict_soft_pinned)
+                          .build();
+        MasterService master(config);
+        master.SetVSegmentService(vsegments);
+        const UUID client = generate_uuid();
+        Segment mounted;
+        mounted.id = segment_id;
+        mounted.name = "nof-v2-softpin-seg";
+        mounted.base = 0x400000;
+        mounted.size = 1 << 20;
+        mounted.te_endpoint = "10.0.0.1:12345";
+        ASSERT_TRUE(master.MountSegment(mounted, client).has_value());
+        ReplicateConfig replicas;
+        replicas.replica_num = 1;
+        replicas.with_soft_pin = true;
+
+        auto start = [&](const std::string& key) {
+            tl::expected<std::optional<PutStartResult>, ErrorCode> started;
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                started = master.TryVSegmentPutStart(client, key, tenant, 64,
+                                                     replicas);
+                if (started && started->has_value()) break;
+                if (!started &&
+                    started.error() != ErrorCode::VSEGMENT_CREATING) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return started;
+        };
+
+        for (const auto& key : keys) {
+            auto started = start(key);
+            ASSERT_TRUE(started.has_value());
+            ASSERT_TRUE(started->has_value());
+            ObjectMeta object{key, std::nullopt};
+            ASSERT_TRUE(master.PutEnd(client, object, tenant,
+                                      ReplicaType::MEMORY,
+                                      (**started).operation_id));
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        master.RunNoFBatchEvictForTesting(/*evict_ratio_target=*/1.0,
+                                          /*evict_ratio_lowerbound=*/1.0);
+        for (const auto& key : keys) {
+            EXPECT_EQ(master.GetReplicaList(key, tenant).has_value(),
+                      !expect_evicted);
+        }
+    };
+
+    run_scenario(/*allow_evict_soft_pinned=*/false, /*expect_evicted=*/false);
+    run_scenario(/*allow_evict_soft_pinned=*/true, /*expect_evicted=*/true);
+}
+
 TEST(VSegmentLayoutMasterTest, BatchAndSingleResponsesCarryResolvedLayouts) {
     const std::string key = "layout-master-batch";
     const auto& tenant = TenantId::Default();

@@ -76,6 +76,13 @@ namespace {
 
 constexpr int kMaxTenantQuotaEvictionRetries = 2;
 
+// Upper bound on NoF eviction candidates collected per cycle. The bound keeps
+// the scan short when expired candidates are plentiful (the common case when
+// the pool is full) while preserving the early-exit streaming design. A larger
+// window would batch more work per cycle but also lengthen the shard-lock
+// critical path; the next cycle (10 ms later) continues if more is needed.
+constexpr size_t kNoFCandidateCap = 1024;
+
 // Per-cycle offload cap as a fraction of `offloading_queue_limit_`. Used only
 // when offload-on-evict mode is active. Defers memory eviction for at most
 // this fraction of the queue limit per BatchEvict cycle; beyond that, eviction
@@ -15062,179 +15069,239 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         evict_ratio_lowerbound = evict_ratio_target;
     }
 
+    const auto started_at = std::chrono::steady_clock::now();
     auto now = std::chrono::system_clock::now();
     long evicted_count = 0;
-    long object_count = 0;
+    long evictable_base = 0;
+    long scanned_objects = 0;
+    size_t scanned_shards = 0;
     uint64_t total_freed_size = 0;
 
-    auto is_evictable_nof_media = [this](const Replica& replica) {
-        return (replica.is_nof_replica() || IsNoFVSegmentReplica(replica)) &&
+    // Per-cycle cache: vsegment_id -> whether its profile is NoF. A vsegment's
+    // profile is immutable for its lifetime, so one lookup per vsegment per
+    // cycle is enough; this avoids taking VSegmentService locks for every
+    // replica during the metadata scan.
+    std::unordered_map<std::string, bool> nof_vsegment_cache;
+    auto is_nof_vsegment_replica = [this, &nof_vsegment_cache](
+                                       const Replica& replica) {
+        if (!vsegment_service_ || !replica.is_vsegment_replica()) return false;
+        const auto& descriptor = replica.get_vsegment_descriptor();
+        auto [it, inserted] =
+            nof_vsegment_cache.try_emplace(descriptor.vsegment_id, false);
+        if (inserted) {
+            it->second = IsNoFVSegmentReplica(replica);
+        }
+        return it->second;
+    };
+    auto is_evictable_nof_media = [&](const Replica& replica) {
+        return (replica.is_nof_replica() || is_nof_vsegment_replica(replica)) &&
                replica.is_completed() && replica.get_refcnt() == 0;
     };
-
-    size_t start_idx = randomIndex(metadata_shards_.size());
-    for (size_t i = 0; i < metadata_shards_.size(); i++) {
-        MetadataShardAccessorRW shard(
-            this, (start_idx + i) % metadata_shards_.size());
-        DiscardExpiredProcessingReplicas(shard, now);
-        for (const auto& [tenant_id, tenant_state] : shard->tenants) {
-            object_count += tenant_state.metadata.size();
+    auto has_evictable_nof = [&](const ObjectMetadata& metadata) {
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            if (is_evictable_nof_media(replica)) return true;
         }
+        return false;
+    };
 
-        const long ideal_evict_num =
-            std::ceil(object_count * evict_ratio_target) - evicted_count;
-        if (ideal_evict_num <= 0) {
-            continue;
-        }
+    struct NoFCandidate {
+        size_t shard_idx;
+        TenantId tenant_id;
+        std::string key;
+        std::chrono::system_clock::time_point lease_timeout;
+    };
+    auto older_first = [](const NoFCandidate& lhs, const NoFCandidate& rhs) {
+        return lhs.lease_timeout < rhs.lease_timeout;
+    };
 
-        long shard_evicted_count = 0;
-        for (auto tenant_it = shard->tenants.begin();
-             tenant_it != shard->tenants.end() &&
-             shard_evicted_count < ideal_evict_num;) {
-            auto& tenant_state = tenant_it->second;
-            for (auto it = tenant_state.metadata.begin();
-                 it != tenant_state.metadata.end() &&
-                 shard_evicted_count < ideal_evict_num;) {
-                auto& metadata = it->second;
-                if (metadata.IsHardPinned() || !metadata.IsLeaseExpired(now) ||
-                    metadata.IsSoftPinned(now)) {
-                    ++it;
-                    continue;
-                }
-
-                // Probe: any NoF replicas eligible for eviction?
-                const bool has_evictable_nof =
-                    metadata.HasReplica(is_evictable_nof_media);
-                if (!has_evictable_nof) {
-                    ++it;
-                    continue;
-                }
-
-                // HA strong consistency: persist BEFORE erasing NoF replicas.
-                // Skip the key on persist failure.
-                if (enable_oplog_ && ordered_oplog_writer_) {
-                    auto remaining = BuildRemainingReplicaDescriptors(
-                        metadata, is_evictable_nof_media);
-                    if (enable_oplog_) {
-                        auto reservation = ReserveBatchOpLogSlot();
-                        if (!reservation) {
-                            LOG(WARNING)
-                                << "NoFBatchEvict: OpLog reservation failed "
-                                   "for key="
-                                << it->first << ", err="
-                                << static_cast<int>(reservation.error())
-                                << ", skipping eviction";
-                            ++it;
-                            continue;
+    // Phase 1: collect a bounded candidate window. This replaces the V1
+    // single-pass eviction so victims can be ordered by lease age while still
+    // stopping early when candidates are plentiful.
+    std::vector<NoFCandidate> no_soft_candidates;
+    std::vector<NoFCandidate> soft_candidates;
+    const size_t shard_count = metadata_shards_.size();
+    const size_t start_idx = randomIndex(shard_count);
+    bool window_full = false;
+    for (size_t i = 0; i < shard_count && !window_full; ++i) {
+        const size_t shard_idx = (start_idx + i) % shard_count;
+        {
+            MetadataShardAccessorRW shard(this, shard_idx);
+            DiscardExpiredProcessingReplicas(shard, now);
+            for (const auto& [tenant_id, tenant_state] : shard->tenants) {
+                for (const auto& [key, metadata] : tenant_state.metadata) {
+                    ++scanned_objects;
+                    // Match memory BatchEvict: hard-pinned objects are not part
+                    // of the evictable base, while soft-pinned objects are.
+                    if (metadata.IsHardPinned()) continue;
+                    if (!has_evictable_nof(metadata)) continue;
+                    ++evictable_base;
+                    if (!metadata.IsLeaseExpired(now)) continue;
+                    if (metadata.IsSoftPinned(now)) {
+                        if (allow_evict_soft_pinned_objects_) {
+                            soft_candidates.push_back(
+                                {shard_idx, tenant_id, key,
+                                 metadata.lease_timeout});
                         }
-                        std::vector<ReplicaID> removed_ids;
-                        metadata.VisitReplicas(
-                            is_evictable_nof_media,
-                            [&removed_ids](Replica& replica) {
-                                removed_ids.push_back(replica.id());
-                                replica.mark_removed();
-                            });
-                        const size_t removed_count = removed_ids.size();
-                        tl::expected<OpLogEntry, ErrorCode> persist_result;
-                        if (remaining.empty()) {
-                            persist_result =
-                                AppendReservedOpLogWithDurableFinalize(
-                                    std::move(reservation.value()),
-                                    OpType::REMOVE, tenant_it->first.value(),
-                                    it->first, {},
-                                    [this,
-                                     removed_ids = std::move(removed_ids)](
-                                        const OpLogEntry& durable_entry) {
-                                        FinalizeRemovedReplicasAfterDurable(
-                                            durable_entry, removed_ids,
-                                            QuotaEraseMode::kFull);
-                                    });
-                        } else {
-                            persist_result = AppendReservedOpLogWithDurableFinalize(
-                                std::move(reservation.value()), OpType::PUT_END,
-                                tenant_it->first.value(), it->first,
-                                SerializeMetadataForOpLogFromReplicaDescriptors(
-                                    metadata.client_id, metadata.size,
-                                    remaining, metadata.group_id,
-                                    metadata.data_type),
-                                [this, removed_ids = std::move(removed_ids)](
-                                    const OpLogEntry& durable_entry) {
-                                    FinalizeRemovedReplicasAfterDurable(
-                                        durable_entry, removed_ids,
-                                        QuotaEraseMode::kFull);
-                                });
-                        }
-                        if (!persist_result) {
-                            LOG(WARNING)
-                                << "NoFBatchEvict: OpLog persist failed for "
-                                   "key="
-                                << it->first << ", err="
-                                << static_cast<int>(persist_result.error())
-                                << ", skipping eviction";
-                            ++it;
-                            continue;
-                        }
-                        total_freed_size += metadata.size * removed_count;
-                        shard_evicted_count++;
-                        ++it;
-                        continue;
-                    }
-
-                    tl::expected<OpLogEntry, ErrorCode> persist_result;
-                    if (remaining.empty()) {
-                        persist_result = AppendOpLogWithDurableFinalize(
-                            OpType::REMOVE, tenant_it->first.value(), it->first,
-                            {}, nullptr);
                     } else {
-                        persist_result = AppendOpLogWithDurableFinalize(
-                            OpType::PUT_END, tenant_it->first.value(),
-                            it->first,
-                            SerializeMetadataForOpLogFromReplicaDescriptors(
-                                metadata.client_id, metadata.size, remaining,
-                                metadata.group_id, metadata.data_type),
-                            nullptr);
+                        no_soft_candidates.push_back(
+                            {shard_idx, tenant_id, key,
+                             metadata.lease_timeout});
                     }
-                    if (!persist_result) {
-                        LOG(WARNING)
-                            << "NoFBatchEvict: OpLog persist failed for key="
-                            << it->first << ", err="
-                            << static_cast<int>(persist_result.error())
-                            << ", skipping eviction";
-                        ++it;
-                        continue;
+                    if (no_soft_candidates.size() + soft_candidates.size() >=
+                        kNoFCandidateCap) {
+                        window_full = true;
+                        break;
                     }
                 }
-
-                // Release the vsegment logical range before dropping the
-                // replica; plain NoF replicas are unaffected by this path.
-                const size_t erased = EraseReplicasWithCacheTotalAccounting(
-                    metadata, is_evictable_nof_media);
-                if (erased == 0) {
-                    ++it;
-                    continue;
-                }
-
-                total_freed_size += metadata.size * erased;
-                shard_evicted_count++;
-                PublishKvRemovedAfterEvict(it->first, metadata.size * erased,
-                                           "disk", metadata, tenant_it->first);
-                if (!metadata.IsValid()) {
-                    it = EraseMetadata(tenant_state, it, tenant_it->first,
-                                       QuotaEraseMode::kFull, &shard);
-                } else {
-                    ++it;
-                }
-            }
-            if (tenant_state.Empty()) {
-                tenant_it = shard->tenants.erase(tenant_it);
-            } else {
-                ++tenant_it;
+                if (window_full) break;
             }
         }
-        evicted_count += shard_evicted_count;
+        ++scanned_shards;
     }
 
-    if (evicted_count > 0) {
+    const long target_num =
+        static_cast<long>(std::ceil(evictable_base * evict_ratio_target));
+    const long lower_num =
+        static_cast<long>(std::ceil(evictable_base * evict_ratio_lowerbound));
+
+    struct EvictPassResult {
+        long evicted = 0;
+        bool stop_cycle = false;
+    };
+    auto evict_candidates = [&](const std::vector<NoFCandidate>& candidates,
+                                long limit,
+                                bool allow_soft_pinned) -> EvictPassResult {
+        EvictPassResult result;
+        for (const auto& candidate : candidates) {
+            if (result.evicted >= limit) break;
+            MetadataShardAccessorRW shard(this, candidate.shard_idx);
+            auto tenant_it = shard->tenants.find(candidate.tenant_id);
+            if (tenant_it == shard->tenants.end()) continue;
+            auto& tenant_state = tenant_it->second;
+            auto metadata_it = tenant_state.metadata.find(candidate.key);
+            if (metadata_it == tenant_state.metadata.end()) continue;
+            auto& metadata = metadata_it->second;
+            // Re-validate: the state may have changed since Phase 1.
+            if (metadata.IsHardPinned() || !metadata.IsLeaseExpired(now)) {
+                continue;
+            }
+            if (!allow_soft_pinned && metadata.IsSoftPinned(now)) continue;
+            if (!has_evictable_nof(metadata)) continue;
+
+            if (enable_oplog_ && ordered_oplog_writer_) {
+                auto remaining = BuildRemainingReplicaDescriptors(
+                    metadata, is_evictable_nof_media);
+                auto reservation = ReserveBatchOpLogSlot();
+                if (!reservation) {
+                    LOG(WARNING)
+                        << "NoFBatchEvict: OpLog reservation failed for key="
+                        << candidate.key << ", err="
+                        << static_cast<int>(reservation.error())
+                        << ", stopping eviction cycle";
+                    result.stop_cycle = true;
+                    break;
+                }
+                std::vector<ReplicaID> removed_ids;
+                metadata.VisitReplicas(
+                    is_evictable_nof_media,
+                    [&removed_ids](Replica& replica) {
+                        removed_ids.push_back(replica.id());
+                        replica.mark_removed();
+                    });
+                const size_t removed_count = removed_ids.size();
+                tl::expected<OpLogEntry, ErrorCode> persist_result;
+                if (remaining.empty()) {
+                    persist_result = AppendReservedOpLogWithDurableFinalize(
+                        std::move(reservation.value()), OpType::REMOVE,
+                        tenant_it->first.value(), candidate.key, {},
+                        [this, removed_ids = std::move(removed_ids)](
+                            const OpLogEntry& durable_entry) {
+                            FinalizeRemovedReplicasAfterDurable(
+                                durable_entry, removed_ids,
+                                QuotaEraseMode::kFull);
+                        });
+                } else {
+                    persist_result = AppendReservedOpLogWithDurableFinalize(
+                        std::move(reservation.value()), OpType::PUT_END,
+                        tenant_it->first.value(), candidate.key,
+                        SerializeMetadataForOpLogFromReplicaDescriptors(
+                            metadata.client_id, metadata.size, remaining,
+                            metadata.group_id, metadata.data_type),
+                        [this, removed_ids = std::move(removed_ids)](
+                            const OpLogEntry& durable_entry) {
+                            FinalizeRemovedReplicasAfterDurable(
+                                durable_entry, removed_ids,
+                                QuotaEraseMode::kFull);
+                        });
+                }
+                if (!persist_result) {
+                    LOG(WARNING) << "NoFBatchEvict: OpLog persist failed for "
+                                    "key="
+                                 << candidate.key << ", err="
+                                 << static_cast<int>(persist_result.error())
+                                 << ", skipping eviction";
+                    continue;
+                }
+                total_freed_size += metadata.size * removed_count;
+                ++result.evicted;
+                continue;
+            }
+
+            // Release the vsegment logical range before dropping the replica;
+            // plain NoF replicas are unaffected by this path.
+            const size_t erased = EraseReplicasWithCacheTotalAccounting(
+                metadata, is_evictable_nof_media);
+            if (erased == 0) continue;
+            total_freed_size += metadata.size * erased;
+            ++result.evicted;
+            PublishKvRemovedAfterEvict(candidate.key, metadata.size * erased,
+                                       "disk", metadata, candidate.tenant_id);
+            if (!metadata.IsValid()) {
+                EraseMetadata(tenant_state, metadata_it, candidate.tenant_id,
+                              QuotaEraseMode::kFull, &shard);
+                if (tenant_state.Empty()) {
+                    shard->tenants.erase(tenant_it);
+                }
+            }
+        }
+        return result;
+    };
+
+    std::sort(no_soft_candidates.begin(), no_soft_candidates.end(),
+              older_first);
+    bool stop_cycle = false;
+    if (target_num > 0 && !no_soft_candidates.empty()) {
+        auto pass = evict_candidates(no_soft_candidates, target_num,
+                                     /*allow_soft_pinned=*/false);
+        evicted_count += pass.evicted;
+        stop_cycle = pass.stop_cycle;
+    }
+
+    // Pass 2: top up to the lower bound with soft-pinned candidates when the
+    // configuration allows it.
+    if (!stop_cycle && allow_evict_soft_pinned_objects_ &&
+        evicted_count < lower_num && !soft_candidates.empty()) {
+        std::sort(soft_candidates.begin(), soft_candidates.end(), older_first);
+        auto pass = evict_candidates(soft_candidates, lower_num - evicted_count,
+                                     /*allow_soft_pinned=*/true);
+        evicted_count += pass.evicted;
+        stop_cycle = pass.stop_cycle;
+    }
+
+    if (stop_cycle) {
+        // OpLog reservation backpressure is transient; keep the flag so the
+        // next cycle retries instead of waiting for another failed Put.
+        need_nof_eviction_ = true;
+        if (evicted_count > 0) {
+            MasterMetricManager::instance().inc_eviction_success(
+                evicted_count, total_freed_size);
+            MasterMetricManager::instance().inc_nof_eviction_success(
+                evicted_count, total_freed_size);
+        } else {
+            MasterMetricManager::instance().inc_eviction_fail();
+            MasterMetricManager::instance().inc_nof_eviction_fail();
+        }
+    } else if (evicted_count > 0) {
         need_nof_eviction_ = false;
         if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
         MasterMetricManager::instance().inc_eviction_success(evicted_count,
@@ -15242,16 +15309,28 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         MasterMetricManager::instance().inc_nof_eviction_success(
             evicted_count, total_freed_size);
     } else {
-        if (object_count == 0) {
+        if (evictable_base == 0) {
             need_nof_eviction_ = false;
         }
         MasterMetricManager::instance().inc_eviction_fail();
         MasterMetricManager::instance().inc_nof_eviction_fail();
     }
 
+    const auto elapsed_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started_at)
+            .count();
     VLOG(1) << "action=evict_nof_media"
             << ", evicted_count=" << evicted_count
-            << ", total_freed_size=" << total_freed_size;
+            << ", total_freed_size=" << total_freed_size
+            << ", scanned_shards=" << scanned_shards
+            << ", scanned_objects=" << scanned_objects
+            << ", evictable_base=" << evictable_base
+            << ", candidates="
+            << (no_soft_candidates.size() + soft_candidates.size())
+            << ", target_num=" << target_num
+            << ", lower_num=" << lower_num
+            << ", elapsed_us=" << elapsed_us;
 
     pt_nof_evict.End(0);
 }
