@@ -8466,6 +8466,13 @@ auto MasterService::AllocateAndInsertMetadata(
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     auto& tenant_state = shard->tenants[tenant_id];
     if (!replace_file_replica && tenant_state.metadata.contains(key)) {
+        const auto& existing = tenant_state.metadata.at(key);
+        if (!(existing.HasReplica(&Replica::fn_is_completed) &&
+              existing.AllReplicas(&Replica::fn_is_completed))) {
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
         LOG(INFO) << "key=" << key << ", info=object_already_exists";
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
@@ -8792,6 +8799,13 @@ auto MasterService::AllocateAndInsertMetadata(
                               config.with_soft_pin, config.with_hard_pin,
                               config.data_type, group_id, tenant_id, key));
     if (!inserted) {
+        if (!(it->second.HasReplica(&Replica::fn_is_completed) &&
+              it->second.AllReplicas(&Replica::fn_is_completed))) {
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            abort_reserved_quota();
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
         LOG(INFO) << "key=" << key << ", info=object_already_exists";
         abort_reserved_quota();
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
@@ -8926,6 +8940,12 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 auto cleanup_plan =
                     BuildStaleHandleCleanupPlan(it->second, alive_clients);
                 if (!cleanup_plan.removed_ids.empty()) {
+                    // Classify before persistence marks the stale replicas
+                    // removed: only a fully completed object may report
+                    // OBJECT_ALREADY_EXISTS below.
+                    const bool all_completed_before_cleanup =
+                        it->second.HasReplica(&Replica::fn_is_completed) &&
+                        it->second.AllReplicas(&Replica::fn_is_completed);
                     auto persist_result = PersistStaleHandleCleanupForHA(
                         "PutStart(stale cleanup)", object_id.tenant_id, key,
                         it->second, cleanup_plan);
@@ -8933,6 +8953,12 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                         return tl::make_unexpected(persist_result.error());
                     }
                     if (enable_oplog_) {
+                        if (!all_completed_before_cleanup) {
+                            LOG(INFO) << "key=" << key
+                                      << ", info=object_processing";
+                            return tl::make_unexpected(
+                                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+                        }
                         return tl::make_unexpected(
                             ErrorCode::OBJECT_ALREADY_EXISTS);
                     } else if (CleanupStaleHandles(it->second, alive_clients,
@@ -8944,10 +8970,25 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 }
                 if (it != tenant_state.metadata.end()) {
                     auto& metadata = it->second;
-                    if (metadata.HasReplica(&Replica::fn_is_completed) ||
+                    const bool any_completed =
+                        metadata.HasReplica(&Replica::fn_is_completed);
+                    const bool all_completed =
+                        any_completed &&
+                        metadata.AllReplicas(&Replica::fn_is_completed);
+                    if (!all_completed &&
                         metadata.put_start_time +
                                 put_start_discard_timeout_sec_ >=
                             now) {
+                        // An in-flight or failed-PutEnd object is not a
+                        // completed put. Reporting OBJECT_ALREADY_EXISTS here
+                        // would let the client treat the retry as success and
+                        // lose the object on replay.
+                        LOG(INFO) << "key=" << key
+                                  << ", info=object_processing";
+                        return tl::make_unexpected(
+                            ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+                    }
+                    if (any_completed) {
                         LOG(INFO)
                             << "key=" << key << ", info=object_already_exists";
                         return tl::make_unexpected(
