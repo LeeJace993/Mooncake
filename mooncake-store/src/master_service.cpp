@@ -1700,13 +1700,24 @@ ErrorCode MasterService::RunVSegmentOwnershipReconcile(
                 // The release hook stages state and ACK detaches it. Removing
                 // here would lose the manager before the release hook can
                 // export it.
+                const uint16_t slot_index =
+                    static_cast<uint16_t>(std::stoul(partition_id));
+                const bool owns_slot =
+                    acquiring == partition_id || OwnsSlot(slot_index);
+                if (route.owner_submaster_id.empty() && owns_slot) {
+                    // Recovery: the persisted vsegment state does not carry
+                    // the route owner. The ring (or the in-flight acquisition)
+                    // says this master owns the slot, so claim it before the
+                    // foreign-owner check; otherwise a restart leaves the
+                    // partition foreign forever and never activates its
+                    // vsegments.
+                    route.owner_submaster_id = master_id_;
+                }
                 if (route.owner_submaster_id != master_id_) {
                     ++vseg_stats[2];
                     return;
                 }
-                if (acquiring != partition_id &&
-                    !OwnsSlot(static_cast<uint16_t>(
-                        std::stoul(partition_id)))) {
+                if (!owns_slot) {
                     ++vseg_stats[2];
                     return;
                 }
