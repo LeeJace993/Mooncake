@@ -190,6 +190,44 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
     EXPECT_EQ(3u, p3->sequence_id());
 }
 
+TEST(OrderedOpLogWriterBatchingTest, EncodedByteBudgetSealsEarly) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 8,
+                                 .max_batch_bytes = 1000},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    storage.BlockWrites();
+    auto first = writer.Reserve();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(writer
+                    .Commit(std::move(*first),
+                            MakeEntry("k1", std::string(600, 'p')),
+                            [](const OpLogEntry&) {})
+                    .has_value());
+    ASSERT_TRUE(storage.WaitForBlockedWrite());
+    for (int i = 2; i <= 3; ++i) {
+        auto slot = writer.Reserve();
+        ASSERT_TRUE(slot.has_value());
+        ASSERT_TRUE(writer
+                        .Commit(std::move(*slot),
+                                MakeEntry("k" + std::to_string(i),
+                                          std::string(600, 'p')),
+                                [](const OpLogEntry&) {})
+                        .has_value());
+    }
+    storage.UnblockWrites();
+    ASSERT_TRUE(storage.WaitForWrites(3, std::chrono::seconds(2)));
+    const auto batches = storage.Batches();
+    ASSERT_EQ(batches.size(), 3u);
+    for (const auto& batch : batches) {
+        EXPECT_EQ(batch.entries.size(), 1u);
+    }
+    writer.Stop();
+}
+
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 TEST(OrderedOpLogWriterMetricTest, RecordsDurabilityQueuesAndRetry) {
     FakeBatchWriter storage;

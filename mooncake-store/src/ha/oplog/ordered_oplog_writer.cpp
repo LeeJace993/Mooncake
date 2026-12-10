@@ -50,8 +50,22 @@ struct OrderedOpLogWriter::Impl {
         if (batch_busy || committed_entries.empty()) {
             return;
         }
-        const size_t count =
+        // Bound the batch by encoded bytes as well as entry count: etcd rejects
+        // a request whose value exceeds --max-request-bytes (default 1.5MiB)
+        // and the batch JSON base64-encodes every payload.
+        size_t count = 0;
+        size_t encoded_bytes = 0;
+        const size_t max_count =
             std::min(committed_entries.size(), config.max_entries_per_batch);
+        for (; count < max_count; ++count) {
+            const auto& entry = committed_entries[count].entry;
+            const size_t entry_bytes =
+                4 * ((entry.payload.size() + 2) / 3) +
+                entry.tenant_id.size() + entry.object_key.size() + 64;
+            if (count > 0 && encoded_bytes + entry_bytes > config.max_batch_bytes)
+                break;
+            encoded_bytes += entry_bytes;
+        }
         ready_entries.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             ready_entries.push_back(std::move(committed_entries.front()));
