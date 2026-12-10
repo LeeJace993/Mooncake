@@ -8998,8 +8998,21 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         MetadataShardAccessorRW shard(this, retry_shard_idx.value());
         auto& retry_tenant_state = shard->tenants[object_id.tenant_id];
         if (GetGroupRoute(object_id.tenant_id, object_id.user_key)
-                .has_value() ||
-            retry_tenant_state.metadata.contains(key)) {
+                .has_value()) {
+            LOG(INFO) << "key=" << key << ", info=object_already_exists";
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        auto existing_it = retry_tenant_state.metadata.find(key);
+        if (existing_it != retry_tenant_state.metadata.end()) {
+            if (!existing_it->second.AllReplicas(
+                    &Replica::fn_is_completed)) {
+                // A processing object is not a completed put: do not let a
+                // retry treat it as success. The original put will be
+                // finalized by its owner or reclaimed after lease expiry.
+                LOG(INFO) << "key=" << key << ", info=object_processing";
+                return tl::make_unexpected(
+                    ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+            }
             LOG(INFO) << "key=" << key << ", info=object_already_exists";
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
