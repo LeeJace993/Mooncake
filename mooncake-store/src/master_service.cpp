@@ -1193,6 +1193,7 @@ MasterService::TryVSegmentPutStart(
             return tl::make_unexpected(
                 ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
         }
+        LOG(INFO) << "key=" << key << ", info=object_already_exists";
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     pt_metadata.End(0);
