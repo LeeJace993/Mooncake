@@ -1140,6 +1140,7 @@ MasterService::TryVSegmentPutStart(
             : std::string{};
     pt_descriptors.End(0);
     bool inserted = false;
+    bool existing_incomplete = false;
     {
         const auto shard_idx = getShardIndex(*normalized, key);
         SpDiag::PerfPoint pt_shard_lock(
@@ -1170,11 +1171,28 @@ MasterService::TryVSegmentPutStart(
                 tenant_state.processing_keys.insert(key);
             }
         }
+        if (!inserted) {
+            auto existing_it = tenant_state.metadata.find(key);
+            if (existing_it != tenant_state.metadata.end()) {
+                existing_incomplete =
+                    !(existing_it->second.HasReplica(
+                          &Replica::fn_is_completed) &&
+                      existing_it->second.AllReplicas(
+                          &Replica::fn_is_completed));
+            }
+        }
         pt_mutation.End(inserted ? 0 : -1);
     }
     if (!inserted) {
         rollback(true);
         pt_metadata.End(-1);
+        if (existing_incomplete) {
+            // A processing object is not a completed put: a retry must not
+            // be reported as success, or it would be lost on replay.
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     pt_metadata.End(0);
