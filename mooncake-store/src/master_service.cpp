@@ -1702,8 +1702,15 @@ ErrorCode MasterService::RunVSegmentOwnershipReconcile(
                 // export it.
                 const uint16_t slot_index =
                     static_cast<uint16_t>(std::stoul(partition_id));
+                // Use expected ownership, not ready ownership: after a
+                // restart the slot is expected-owned but not ready until its
+                // metadata/vsegment state is installed. Using OwnsSlot() here
+                // would create a recovery cycle (ready requires reconcile,
+                // reconcile requires ready).
                 const bool owns_slot =
-                    acquiring == partition_id || OwnsSlot(slot_index);
+                    acquiring == partition_id ||
+                    CheckSlotServiceability(slot_index) !=
+                        ErrorCode::SLOT_NOT_OWNED;
                 if (route.owner_submaster_id.empty() && owns_slot) {
                     // Recovery: the persisted vsegment state does not carry
                     // the route owner. The ring (or the in-flight acquisition)
