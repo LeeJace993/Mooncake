@@ -9116,29 +9116,30 @@ auto MasterService::PutEndInternal(
     SpDiag::PerfPoint pt_metadata(PerfKey::MASTER_PUT_END_METADATA,
                                   SpDiag::PerfLevel::MODULE);
     pt_metadata.Start();
+    auto is_target_replica = [replica_type](const Replica& replica) {
+        if (replica.is_vsegment_replica()) {
+            return replica_type == ReplicaType::ALL ||
+                   replica_type == ReplicaType::MEMORY ||
+                   replica_type == ReplicaType::VSEGMENT;
+        }
+        if (replica_type == ReplicaType::ALL) {
+            return (replica.is_memory_replica() &&
+                    !replica.has_invalid_mem_handle()) ||
+                   (replica.is_nof_replica() &&
+                    !replica.has_invalid_nof_handle());
+        }
+        if (replica_type == ReplicaType::MEMORY) {
+            return replica.is_memory_replica() &&
+                   !replica.has_invalid_mem_handle();
+        }
+        if (replica_type == ReplicaType::NOF_SSD) {
+            return replica.is_nof_replica() &&
+                   !replica.has_invalid_nof_handle();
+        }
+        return replica.type() == replica_type;
+    };
     metadata.VisitReplicas(
-        [replica_type](const Replica& replica) {
-            if (replica.is_vsegment_replica()) {
-                return replica_type == ReplicaType::ALL ||
-                       replica_type == ReplicaType::MEMORY ||
-                       replica_type == ReplicaType::VSEGMENT;
-            }
-            if (replica_type == ReplicaType::ALL) {
-                return (replica.is_memory_replica() &&
-                        !replica.has_invalid_mem_handle()) ||
-                       (replica.is_nof_replica() &&
-                        !replica.has_invalid_nof_handle());
-            }
-            if (replica_type == ReplicaType::MEMORY) {
-                return replica.is_memory_replica() &&
-                       !replica.has_invalid_mem_handle();
-            }
-            if (replica_type == ReplicaType::NOF_SSD) {
-                return replica.is_nof_replica() &&
-                       !replica.has_invalid_nof_handle();
-            }
-            return replica.type() == replica_type;
-        },
+        is_target_replica,
         [](Replica& replica) { replica.mark_complete(); });
 
     if (object_meta.object_checksum.has_value() ||
@@ -9201,19 +9202,12 @@ auto MasterService::PutEndInternal(
             });
     }
 
-    // If the object is completed, remove it from the processing set.
-    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
-        accessor.InProcessing()) {
-        accessor.EraseFromProcessing();
-    }
-
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     // 1. Set lease timeout to now, indicating that the object has no lease
     // at beginning. 2. If this object has soft pin enabled, set it to be soft
     // pinned.
     metadata.GrantLease(0, default_kv_soft_pin_ttl_);
-    PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
 
     // TODO(P99-diag): Temporarily disable PutEnd IO-pattern recording. The
     // synchronous feedback path runs every 64 accesses and was observed to
@@ -9256,9 +9250,25 @@ auto MasterService::PutEndInternal(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
         pt_object_oplog.End(result ? 0 : -1);
         if (!result) {
+            // Never report success when the durable PUT_END was not queued:
+            // revert the completion and keep the key in the processing set so
+            // the client's retry can finish it instead of leaving a phantom
+            // object that disappears after replay.
+            metadata.VisitReplicas(
+                is_target_replica,
+                [](Replica& replica) { replica.mark_processing(); });
             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
                          << ", err=" << static_cast<int>(result.error());
+            pt_metadata.End(-1);
+            pt_shard_lock_hold.End(-1);
+            return tl::make_unexpected(result.error());
         }
+    }
+
+    PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
+    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+        accessor.InProcessing()) {
+        accessor.EraseFromProcessing();
     }
 
     pt_metadata.End(0);
