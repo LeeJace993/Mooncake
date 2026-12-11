@@ -104,6 +104,14 @@ class VSegmentService final {
     ErrorCode ReleaseObject(const VSegmentDescriptor& replica,
                             const std::string& object_id);
 
+    // Write-path / eviction queries. An empty profile_name resolves to the
+    // quota snapshot's default profile.
+    bool IsNoFProfile(const std::string& profile_name) const;
+    bool IsNoFVSegment(const std::string& partition_id,
+                       const std::string& vsegment_id);
+    bool IsLengthWithinProfileCapacity(const std::string& profile_name,
+                                       uint64_t length) const;
+
     ErrorCode LoadView(const std::string& partition_id,
                        const std::string& vsegment_id, VSegmentView* view,
                        std::string* detail = nullptr);
