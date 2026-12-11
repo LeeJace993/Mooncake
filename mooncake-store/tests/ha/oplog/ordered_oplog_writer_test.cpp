@@ -199,6 +199,7 @@ TEST(OrderedOpLogWriterBatchingTest, EncodedByteBudgetSealsEarly) {
             const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
         });
+    writer.Start();
     storage.BlockWrites();
     auto first = writer.Reserve();
     ASSERT_TRUE(first.has_value());

@@ -62,6 +62,9 @@ struct OrderedOpLogWriter::Impl {
             const size_t entry_bytes =
                 4 * ((entry.payload.size() + 2) / 3) +
                 entry.tenant_id.size() + entry.object_key.size() + 64;
+            // Always seal at least one entry: a single record may legitimately
+            // exceed the budget (it is still bounded by the per-entry payload
+            // cap), and refusing to seal would stall the writer.
             if (count > 0 && encoded_bytes + entry_bytes > config.max_batch_bytes)
                 break;
             encoded_bytes += entry_bytes;
