@@ -186,6 +186,13 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
         return ErrorCode::INVALID_PARAMS;
     }
     if (encoded.size() > kVSegmentStatePayloadLimit) {
+        LOG(WARNING) << "vsegment_state_payload_oversize partition_id="
+                     << state.partition_id << " revision="
+                     << state.metadata_revision
+                     << " operations=" << state.operation_vsegments.size()
+                     << " json_bytes=" << payload.size()
+                     << " compressed_bytes=" << encoded.size()
+                     << " limit=" << kVSegmentStatePayloadLimit;
         if (detail)
             *detail = "vsegment state payload too large: json=" +
                       std::to_string(payload.size()) +
