@@ -24,6 +24,8 @@
 #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "rpc_helper.h"
+
 #include "mooncake_logging.h"
 #include "mutex.h"
 #include "rpc_service.h"
@@ -736,7 +738,15 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
                 breakdown_log ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
             if constexpr (std::is_void_v<ReturnType>) {
-                result->result();
+                using VoidResponse = decltype(result->result());
+                if constexpr (TlExpected<VoidResponse>) {
+                    auto response = result->result();
+                    if (!response) {
+                        co_return tl::make_unexpected(response.error());
+                    }
+                } else {
+                    result->result();
+                }
                 if (breakdown_log) {
                     result_parse_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(

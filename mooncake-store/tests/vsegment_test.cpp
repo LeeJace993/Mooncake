@@ -29,6 +29,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
@@ -2166,6 +2167,58 @@ TEST(VSegmentHaTest, InitialCheckpointAndDeltaUseTheSameReplayPath) {
     ASSERT_EQ(ApplyVSegmentStateEntry(entry, states), ErrorCode::OK);
     EXPECT_EQ(states.at("partition-1").metadata_revision, 43u);
     EXPECT_EQ(states.at("partition-1").route_epoch, 4u);
+}
+
+TEST(VSegmentHaTest, CompressedFullStateReplaysThroughBothEntryPoints) {
+    std::mutex captured_mutex;
+    std::vector<OpLogEntry> captured;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
+        [&](const OpLogBatchRecord& batch, const DurablePrefix&) {
+            std::lock_guard<std::mutex> lock(captured_mutex);
+            for (const auto& entry : batch.entries) captured.push_back(entry);
+            return ErrorCode::OK;
+        });
+    writer.Start();
+    OrderedOpLogVSegmentCommitter committer(&writer);
+    PartitionVSegmentSnapshot state;
+    state.partition_id = "partition-1";
+    state.config_generation = 1;
+    state.route_epoch = 1;
+    state.metadata_revision = 1;
+    for (int i = 0; i < 2048; ++i) {
+        state.operation_vsegments.emplace("operation-" + std::to_string(i),
+                                          "vsegment-" + std::to_string(i % 16));
+    }
+    ASSERT_EQ(committer.Commit(state, "recovery_reconcile", nullptr),
+              ErrorCode::OK);
+    writer.Stop();
+    ASSERT_EQ(captured.size(), 1u);
+    const auto& entry = captured.front();
+    // New records are zstd frames; legacy records stay plain JSON.
+    ASSERT_GE(entry.payload.size(), 4u);
+    EXPECT_EQ(static_cast<unsigned char>(entry.payload[0]), 0x28);
+    EXPECT_EQ(static_cast<unsigned char>(entry.payload[1]), 0xB5);
+    EXPECT_EQ(static_cast<unsigned char>(entry.payload[2]), 0x2F);
+    EXPECT_EQ(static_cast<unsigned char>(entry.payload[3]), 0xFD);
+    EXPECT_LT(entry.payload.size(), 768 * 1024);
+
+    PartitionVSegmentSnapshot base;
+    base.partition_id = state.partition_id;
+    PartitionVSegmentSnapshot recovered;
+    std::string detail;
+    ASSERT_EQ(ReplayVSegmentState(base, {entry}, &recovered, &detail),
+              ErrorCode::OK)
+        << detail;
+    EXPECT_EQ(recovered.operation_vsegments.size(),
+              state.operation_vsegments.size());
+    EXPECT_EQ(recovered.metadata_revision, state.metadata_revision);
+
+    std::unordered_map<std::string, PartitionVSegmentSnapshot> states;
+    ASSERT_EQ(ApplyVSegmentStateEntry(entry, states, &detail), ErrorCode::OK)
+        << detail;
+    EXPECT_EQ(states.at(state.partition_id).operation_vsegments.size(),
+              state.operation_vsegments.size());
 }
 
 // These regressions use an in-process storage callback, not an etcd server.

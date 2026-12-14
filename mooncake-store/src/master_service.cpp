@@ -1140,6 +1140,7 @@ MasterService::TryVSegmentPutStart(
             : std::string{};
     pt_descriptors.End(0);
     bool inserted = false;
+    bool existing_incomplete = false;
     {
         const auto shard_idx = getShardIndex(*normalized, key);
         SpDiag::PerfPoint pt_shard_lock(
@@ -1170,11 +1171,29 @@ MasterService::TryVSegmentPutStart(
                 tenant_state.processing_keys.insert(key);
             }
         }
+        if (!inserted) {
+            auto existing_it = tenant_state.metadata.find(key);
+            if (existing_it != tenant_state.metadata.end()) {
+                existing_incomplete =
+                    !(existing_it->second.HasReplica(
+                          &Replica::fn_is_completed) &&
+                      existing_it->second.AllReplicas(
+                          &Replica::fn_is_completed));
+            }
+        }
         pt_mutation.End(inserted ? 0 : -1);
     }
     if (!inserted) {
         rollback(true);
         pt_metadata.End(-1);
+        if (existing_incomplete) {
+            // A processing object is not a completed put: a retry must not
+            // be reported as success, or it would be lost on replay.
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        LOG(INFO) << "key=" << key << ", info=object_already_exists";
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     pt_metadata.End(0);
@@ -1700,13 +1719,31 @@ ErrorCode MasterService::RunVSegmentOwnershipReconcile(
                 // The release hook stages state and ACK detaches it. Removing
                 // here would lose the manager before the release hook can
                 // export it.
+                const uint16_t slot_index =
+                    static_cast<uint16_t>(std::stoul(partition_id));
+                // Use expected ownership, not ready ownership: after a
+                // restart the slot is expected-owned but not ready until its
+                // metadata/vsegment state is installed. Using OwnsSlot() here
+                // would create a recovery cycle (ready requires reconcile,
+                // reconcile requires ready).
+                const bool owns_slot =
+                    acquiring == partition_id ||
+                    CheckSlotServiceability(slot_index) !=
+                        ErrorCode::SLOT_NOT_OWNED;
+                if (route.owner_submaster_id.empty() && owns_slot) {
+                    // Recovery: the persisted vsegment state does not carry
+                    // the route owner. The ring (or the in-flight acquisition)
+                    // says this master owns the slot, so claim it before the
+                    // foreign-owner check; otherwise a restart leaves the
+                    // partition foreign forever and never activates its
+                    // vsegments.
+                    route.owner_submaster_id = master_id_;
+                }
                 if (route.owner_submaster_id != master_id_) {
                     ++vseg_stats[2];
                     return;
                 }
-                if (acquiring != partition_id &&
-                    !OwnsSlot(static_cast<uint16_t>(
-                        std::stoul(partition_id)))) {
+                if (!owns_slot) {
                     ++vseg_stats[2];
                     return;
                 }
@@ -8448,6 +8485,13 @@ auto MasterService::AllocateAndInsertMetadata(
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     auto& tenant_state = shard->tenants[tenant_id];
     if (!replace_file_replica && tenant_state.metadata.contains(key)) {
+        const auto& existing = tenant_state.metadata.at(key);
+        if (!(existing.HasReplica(&Replica::fn_is_completed) &&
+              existing.AllReplicas(&Replica::fn_is_completed))) {
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
         LOG(INFO) << "key=" << key << ", info=object_already_exists";
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
@@ -8774,6 +8818,13 @@ auto MasterService::AllocateAndInsertMetadata(
                               config.with_soft_pin, config.with_hard_pin,
                               config.data_type, group_id, tenant_id, key));
     if (!inserted) {
+        if (!(it->second.HasReplica(&Replica::fn_is_completed) &&
+              it->second.AllReplicas(&Replica::fn_is_completed))) {
+            LOG(INFO) << "key=" << key << ", info=object_processing";
+            abort_reserved_quota();
+            return tl::make_unexpected(
+                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
         LOG(INFO) << "key=" << key << ", info=object_already_exists";
         abort_reserved_quota();
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
@@ -8908,6 +8959,12 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 auto cleanup_plan =
                     BuildStaleHandleCleanupPlan(it->second, alive_clients);
                 if (!cleanup_plan.removed_ids.empty()) {
+                    // Classify before persistence marks the stale replicas
+                    // removed: only a fully completed object may report
+                    // OBJECT_ALREADY_EXISTS below.
+                    const bool all_completed_before_cleanup =
+                        it->second.HasReplica(&Replica::fn_is_completed) &&
+                        it->second.AllReplicas(&Replica::fn_is_completed);
                     auto persist_result = PersistStaleHandleCleanupForHA(
                         "PutStart(stale cleanup)", object_id.tenant_id, key,
                         it->second, cleanup_plan);
@@ -8915,6 +8972,12 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                         return tl::make_unexpected(persist_result.error());
                     }
                     if (enable_oplog_) {
+                        if (!all_completed_before_cleanup) {
+                            LOG(INFO) << "key=" << key
+                                      << ", info=object_processing";
+                            return tl::make_unexpected(
+                                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+                        }
                         return tl::make_unexpected(
                             ErrorCode::OBJECT_ALREADY_EXISTS);
                     } else if (CleanupStaleHandles(it->second, alive_clients,
@@ -8926,10 +8989,25 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 }
                 if (it != tenant_state.metadata.end()) {
                     auto& metadata = it->second;
-                    if (metadata.HasReplica(&Replica::fn_is_completed) ||
+                    const bool any_completed =
+                        metadata.HasReplica(&Replica::fn_is_completed);
+                    const bool all_completed =
+                        any_completed &&
+                        metadata.AllReplicas(&Replica::fn_is_completed);
+                    if (!all_completed &&
                         metadata.put_start_time +
                                 put_start_discard_timeout_sec_ >=
                             now) {
+                        // An in-flight or failed-PutEnd object is not a
+                        // completed put. Reporting OBJECT_ALREADY_EXISTS here
+                        // would let the client treat the retry as success and
+                        // lose the object on replay.
+                        LOG(INFO) << "key=" << key
+                                  << ", info=object_processing";
+                        return tl::make_unexpected(
+                            ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+                    }
+                    if (any_completed) {
                         LOG(INFO)
                             << "key=" << key << ", info=object_already_exists";
                         return tl::make_unexpected(
@@ -8980,8 +9058,21 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         MetadataShardAccessorRW shard(this, retry_shard_idx.value());
         auto& retry_tenant_state = shard->tenants[object_id.tenant_id];
         if (GetGroupRoute(object_id.tenant_id, object_id.user_key)
-                .has_value() ||
-            retry_tenant_state.metadata.contains(key)) {
+                .has_value()) {
+            LOG(INFO) << "key=" << key << ", info=object_already_exists";
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        auto existing_it = retry_tenant_state.metadata.find(key);
+        if (existing_it != retry_tenant_state.metadata.end()) {
+            if (!existing_it->second.AllReplicas(
+                    &Replica::fn_is_completed)) {
+                // A processing object is not a completed put: do not let a
+                // retry treat it as success. The original put will be
+                // finalized by its owner or reclaimed after lease expiry.
+                LOG(INFO) << "key=" << key << ", info=object_processing";
+                return tl::make_unexpected(
+                    ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+            }
             LOG(INFO) << "key=" << key << ", info=object_already_exists";
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
@@ -9098,29 +9189,30 @@ auto MasterService::PutEndInternal(
     SpDiag::PerfPoint pt_metadata(PerfKey::MASTER_PUT_END_METADATA,
                                   SpDiag::PerfLevel::MODULE);
     pt_metadata.Start();
+    auto is_target_replica = [replica_type](const Replica& replica) {
+        if (replica.is_vsegment_replica()) {
+            return replica_type == ReplicaType::ALL ||
+                   replica_type == ReplicaType::MEMORY ||
+                   replica_type == ReplicaType::VSEGMENT;
+        }
+        if (replica_type == ReplicaType::ALL) {
+            return (replica.is_memory_replica() &&
+                    !replica.has_invalid_mem_handle()) ||
+                   (replica.is_nof_replica() &&
+                    !replica.has_invalid_nof_handle());
+        }
+        if (replica_type == ReplicaType::MEMORY) {
+            return replica.is_memory_replica() &&
+                   !replica.has_invalid_mem_handle();
+        }
+        if (replica_type == ReplicaType::NOF_SSD) {
+            return replica.is_nof_replica() &&
+                   !replica.has_invalid_nof_handle();
+        }
+        return replica.type() == replica_type;
+    };
     metadata.VisitReplicas(
-        [replica_type](const Replica& replica) {
-            if (replica.is_vsegment_replica()) {
-                return replica_type == ReplicaType::ALL ||
-                       replica_type == ReplicaType::MEMORY ||
-                       replica_type == ReplicaType::VSEGMENT;
-            }
-            if (replica_type == ReplicaType::ALL) {
-                return (replica.is_memory_replica() &&
-                        !replica.has_invalid_mem_handle()) ||
-                       (replica.is_nof_replica() &&
-                        !replica.has_invalid_nof_handle());
-            }
-            if (replica_type == ReplicaType::MEMORY) {
-                return replica.is_memory_replica() &&
-                       !replica.has_invalid_mem_handle();
-            }
-            if (replica_type == ReplicaType::NOF_SSD) {
-                return replica.is_nof_replica() &&
-                       !replica.has_invalid_nof_handle();
-            }
-            return replica.type() == replica_type;
-        },
+        is_target_replica,
         [](Replica& replica) { replica.mark_complete(); });
 
     if (object_meta.object_checksum.has_value() ||
@@ -9183,19 +9275,12 @@ auto MasterService::PutEndInternal(
             });
     }
 
-    // If the object is completed, remove it from the processing set.
-    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
-        accessor.InProcessing()) {
-        accessor.EraseFromProcessing();
-    }
-
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     // 1. Set lease timeout to now, indicating that the object has no lease
     // at beginning. 2. If this object has soft pin enabled, set it to be soft
     // pinned.
     metadata.GrantLease(0, default_kv_soft_pin_ttl_);
-    PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
 
     // TODO(P99-diag): Temporarily disable PutEnd IO-pattern recording. The
     // synchronous feedback path runs every 64 accesses and was observed to
@@ -9238,9 +9323,25 @@ auto MasterService::PutEndInternal(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
         pt_object_oplog.End(result ? 0 : -1);
         if (!result) {
+            // Never report success when the durable PUT_END was not queued:
+            // revert the completion and keep the key in the processing set so
+            // the client's retry can finish it instead of leaving a phantom
+            // object that disappears after replay.
+            metadata.VisitReplicas(
+                is_target_replica,
+                [](Replica& replica) { replica.mark_processing(); });
             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
                          << ", err=" << static_cast<int>(result.error());
+            pt_metadata.End(-1);
+            pt_shard_lock_hold.End(-1);
+            return tl::make_unexpected(result.error());
         }
+    }
+
+    PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
+    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+        accessor.InProcessing()) {
+        accessor.EraseFromProcessing();
     }
 
     pt_metadata.End(0);
