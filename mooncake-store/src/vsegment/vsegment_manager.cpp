@@ -1231,6 +1231,14 @@ bool VSegmentManager::FindView(const std::string& vsegment_id,
     return true;
 }
 
+std::optional<std::string> VSegmentManager::ProfileNameOf(
+    const std::string& vsegment_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto vsegment = vsegments_.find(vsegment_id);
+    if (vsegment == vsegments_.end()) return std::nullopt;
+    return vsegment->second.profile_name;
+}
+
 void VSegmentManager::ComputePoolCapacity() {
     quota_bytes_ = 0;
     capacity_bytes_ = 0;
