@@ -15148,8 +15148,14 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         return it->second;
     };
     auto is_evictable_nof_media = [&](const Replica& replica) {
+        // Align with 1113's memory vsegment policy (`IsEvictableMemoryReplica`):
+        // a replica must be completed, unheld and readable before eviction.
+        // For vsegment replicas `IsReplicaReadable` returns true because they
+        // carry no client endpoint; for classic NoF replicas it filters
+        // invalid handles/endpoints.
         return (replica.is_nof_replica() || is_nof_vsegment_replica(replica)) &&
-               replica.is_completed() && replica.get_refcnt() == 0;
+               replica.is_completed() && replica.get_refcnt() == 0 &&
+               IsReplicaReadable(replica);
     };
     auto has_evictable_nof = [&](const ObjectMetadata& metadata) {
         for (const auto& replica : metadata.GetAllReplicas()) {
