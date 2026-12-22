@@ -269,6 +269,13 @@ ErrorCode VSegmentService::RemovePartition(const std::string& partition_id,
     return ErrorCode::OK;
 }
 
+std::optional<uint64_t> VSegmentService::GetPartitionRouteEpoch(
+    const std::string& partition_id) {
+    auto manager = FindPartition(partition_id);
+    if (!manager) return std::nullopt;
+    return manager->RouteEpoch();
+}
+
 ErrorCode VSegmentService::SnapshotPartition(
     const std::string& partition_id, PartitionVSegmentSnapshot* snapshot) {
     if (!snapshot) return ErrorCode::INVALID_PARAMS;
