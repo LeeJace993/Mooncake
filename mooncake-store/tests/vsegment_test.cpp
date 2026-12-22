@@ -2655,9 +2655,11 @@ TEST(VSegmentServiceTest, ReconcilesManagerFromPartitionRouteEpoch) {
     route.route_epoch = 3;
     route.state = static_cast<int32_t>(partition::PartitionState::kActive);
 
+    EXPECT_FALSE(service.GetPartitionRouteEpoch("partition-1").has_value());
     EXPECT_EQ(service.ReconcilePartitionRoute(route, "submaster-a",
                                               Committer()),
               ErrorCode::OK);
+    EXPECT_EQ(service.GetPartitionRouteEpoch("partition-1"), 3u);
     route.state =
         static_cast<int32_t>(partition::PartitionState::kMigrating);
     route.target_submaster_id = "submaster-b";
@@ -2665,6 +2667,7 @@ TEST(VSegmentServiceTest, ReconcilesManagerFromPartitionRouteEpoch) {
     EXPECT_EQ(service.ReconcilePartitionRoute(route, "submaster-a",
                                               Committer()),
               ErrorCode::OK);
+    EXPECT_EQ(service.GetPartitionRouteEpoch("partition-1"), 4u);
     EXPECT_EQ(service.StartPut("partition-1", 3, "stale", 16).error,
               ErrorCode::STALE_ROUTE);
 
@@ -2674,6 +2677,7 @@ TEST(VSegmentServiceTest, ReconcilesManagerFromPartitionRouteEpoch) {
     route.route_epoch = 5;
     EXPECT_EQ(service.ReconcilePartitionRoute(route, "submaster-a", nullptr),
               ErrorCode::OK);
+    EXPECT_FALSE(service.GetPartitionRouteEpoch("partition-1").has_value());
     EXPECT_EQ(service.StartPut("partition-1", 5, "not-owner", 16).error,
               ErrorCode::STALE_ROUTE);
 }

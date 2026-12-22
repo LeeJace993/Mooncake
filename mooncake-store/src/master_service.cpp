@@ -1710,13 +1710,12 @@ ErrorCode MasterService::RunVSegmentOwnershipReconcile(
                     ++vseg_stats[2];
                     return;
                 }
-                vsegment::PartitionVSegmentSnapshot current;
-                if (vsegment_service_->SnapshotPartition(partition_id,
-                                                         &current) ==
-                    ErrorCode::OK) {
+                // Avoid copying allocator state on every ownership heartbeat.
+                if (auto epoch = vsegment_service_->GetPartitionRouteEpoch(
+                        partition_id)) {
                     // Unrelated etcd writes must not invalidate in-flight
                     // requests.
-                    route.route_epoch = current.route_epoch;
+                    route.route_epoch = *epoch;
                 } else if (state) {
                     route.route_epoch =
                         std::max(route.route_epoch, state->route_epoch);

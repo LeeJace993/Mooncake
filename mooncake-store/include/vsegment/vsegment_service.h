@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -45,6 +46,8 @@ class VSegmentService final {
     // Put/Commit/Abort/Release hot path does not pay an O(partitions)
     // scan on every request. Ownership changes pass force=true.
     void RefreshMetrics(bool force = false);
+    std::optional<uint64_t> GetPartitionRouteEpoch(
+        const std::string& partition_id);
     ErrorCode SnapshotPartition(const std::string& partition_id,
                                 PartitionVSegmentSnapshot* snapshot);
     std::vector<VSegmentView> ActiveViews();
