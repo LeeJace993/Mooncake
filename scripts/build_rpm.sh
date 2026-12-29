@@ -138,6 +138,28 @@ build_rpm_for_platform() {
     else
         echo "Warning: transfer_engine_bench not found in ${PLATFORM_BUILD_DIR}, skipping..."
     fi
+
+    # NoF helper binaries (only present when mooncake was built with USE_NOF=ON)
+    local NOF_BINARIES=(
+        "mooncake-store/src/nof_register"
+        "mooncake-store/src/nof_unregister"
+        "mooncake-store/src/vsegment_quota_planner"
+        "mooncake-store/benchmarks/kvtest/mooncake_kvtest"
+    )
+    local NOF_ENABLED=0
+    local nof_bin
+    for nof_bin in "${NOF_BINARIES[@]}"; do
+        local nof_bin_name
+        nof_bin_name="$(basename "${nof_bin}")"
+        if [ -f "${PLATFORM_BUILD_DIR}/${nof_bin}" ]; then
+            cp "${PLATFORM_BUILD_DIR}/${nof_bin}" \
+                rpmbuild/BUILDROOT/${PACKAGE_NAME}-${PACKAGE_VERSION}-${PACKAGE_RELEASE}.${PLATFORM}/usr/bin/
+            chmod 755 rpmbuild/BUILDROOT/${PACKAGE_NAME}-${PACKAGE_VERSION}-${PACKAGE_RELEASE}.${PLATFORM}/usr/bin/${nof_bin_name}
+            NOF_ENABLED=1
+        else
+            echo "Warning: ${nof_bin_name} not found in ${PLATFORM_BUILD_DIR}, skipping (non-NoF build?)"
+        fi
+    done
     
     # -------------------------------------------------------------------------
     # Copy libraries
@@ -217,94 +239,38 @@ build_rpm_for_platform() {
     fi
     
     # -------------------------------------------------------------------------
-    # Copy header files (only core headers for real_client and dummy_client)
+    # Copy header files (store + transfer engine public headers)
     # -------------------------------------------------------------------------
-    echo "Copying core header files for real_client and dummy_client..."
-    
+    echo "Copying Mooncake header files..."
+
     # Create include directories
-    mkdir -p rpmbuild/BUILDROOT/${PACKAGE_NAME}-${PACKAGE_VERSION}-${PACKAGE_RELEASE}.${PLATFORM}/usr/include/mooncake
-    
-    # Core client headers (real_client and dummy_client dependencies)
-    # These are the essential headers needed for client-side development
-    CORE_HEADERS=(
-        # Main client headers
-        "real_client.h"
-        "dummy_client.h"
-        "pyclient.h"
-        
-        # pyclient dependencies
-        "client_service.h"
-        "client_buffer.hpp"
-        "mutex.h"
-        "utils.h"
-        "file_storage.h"
-        
-        # real_client dependencies
-        "rpc_types.h"
-        
-        # dummy_client dependencies
-        "shm_helper.h"
-        "client_metric.h"
-        
-        # Common types and utilities
-        "types.h"
-        "segment.h"
-        "replica.h"
-        "rpc_helper.h"
-        "rpc_service.h"
-        "config_helper.h"
-        "allocator.h"
-        "allocation_strategy.h"
-        "client_buffer.h"
-        "aligned_client_buffer.h"
-        "eviction_strategy.h"
-        "metadata_store.h"
-        "mmap_arena.h"
-        "pinned_buffer_pool.h"
-        
-        # C API headers
-        "store_c.h"
-    )
-    
-    # Copy core store headers
-    for header in "${CORE_HEADERS[@]}"; do
-        if [ -f mooncake-store/include/${header} ]; then
-            cp mooncake-store/include/${header} rpmbuild/BUILDROOT/${PACKAGE_NAME}-${PACKAGE_VERSION}-${PACKAGE_RELEASE}.${PLATFORM}/usr/include/mooncake/
-        else
-            echo "Warning: Core header ${header} not found"
-        fi
-    done
-    
-    # Transfer engine core headers (needed by real_client)
-    TRANSFER_ENGINE_HEADERS=(
-        "transfer_engine_c.h"
-        "transfer_engine.h"
-        "common.h"
-        "config.h"
-        "error.h"
-        "memory_location.h"
-        "multi_transport.h"
-        "topology.h"
-    )
-    
-    # Copy transfer engine headers
-    for header in "${TRANSFER_ENGINE_HEADERS[@]}"; do
-        if [ -f mooncake-transfer-engine/include/${header} ]; then
-            cp mooncake-transfer-engine/include/${header} rpmbuild/BUILDROOT/${PACKAGE_NAME}-${PACKAGE_VERSION}-${PACKAGE_RELEASE}.${PLATFORM}/usr/include/mooncake/
-        else
-            echo "Warning: Transfer engine header ${header} not found"
-        fi
-    done
-    
-    # Note: Excluding the following directories as they are not needed for basic client usage:
-    # - cachelib_memory_allocator/ (memory allocator internals)
-    # - engram/ (engram store specific)
-    # - ha/ (high availability - leader coordinator, oplog, snapshot)
-    # - hf3fs/ (HF3 filesystem)
-    # - offset_allocator/ (offset allocation)
-    # - serialize/ (serialization utilities)
-    # - spdk/ (SPDK integration)
-    # - utils/s3_helper.h, zstd_util.h (specific utilities)
+    INCLUDE_DST="rpmbuild/BUILDROOT/${PACKAGE_NAME}-${PACKAGE_VERSION}-${PACKAGE_RELEASE}.${PLATFORM}/usr/include/mooncake"
+    mkdir -p "${INCLUDE_DST}"
+
+    # Copy the full include trees instead of a hand-maintained file list so
+    # transitive includes (vsegment/, spdk/, partition/, ha/, ...) stay in sync.
+    # Headers are installed flat under /usr/include/mooncake with subdirectories
+    # preserved (e.g. mooncake/vsegment/file_segment.h, mooncake/spdk/spdk_wrapper.h).
+    if [ -d mooncake-store/include ]; then
+        cp -a mooncake-store/include/. "${INCLUDE_DST}/"
+    else
+        echo "Warning: mooncake-store/include not found"
+    fi
+
+    if [ -d mooncake-transfer-engine/include ]; then
+        cp -a mooncake-transfer-engine/include/. "${INCLUDE_DST}/"
+    else
+        echo "Warning: mooncake-transfer-engine/include not found"
+    fi
+
+    if [ -d mooncake-common/include ]; then
+        cp -a mooncake-common/include/. "${INCLUDE_DST}/"
+    fi
+
+    # Note: These headers are needed to compile against real_client.h /
+    # client_service.h / store_c.h, including the NoF (USE_NOF / USE_NOF_URMA)
+    # paths. Server-only implementation directories are still shipped because
+    # headers such as metadata_store.h and master_metric_manager.h pull them in.
     
     # -------------------------------------------------------------------------
     # Copy configuration files
@@ -324,7 +290,23 @@ build_rpm_for_platform() {
     # Create RPM spec file
     # -------------------------------------------------------------------------
     echo "Creating RPM spec file for ${PLATFORM}..."
-    
+
+    # SPDK is statically linked into mooncake_store/store.so, so the runtime
+    # dependencies are the system libraries SPDK/DPDK and the URMA transport
+    # link against. Add them explicitly for NoF builds (rpmbuild also generates
+    # Requires from ELF NEEDED as a backstop).
+    NOF_REQUIRES=""
+    if [ "${NOF_ENABLED}" = "1" ]; then
+        NOF_REQUIRES+=$'\nRequires:       liburma.so.0()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       librdmacm.so.1()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       libnuma.so.1()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       libisal.so.2()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       libelf.so.1()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       libuuid.so.1()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       libaio.so.1()(64bit)'
+        NOF_REQUIRES+=$'\nRequires:       libbsd.so.0()(64bit)'
+    fi
+
     cat > rpmbuild/SPECS/${PACKAGE_NAME}-${PLATFORM}.spec << EOF
 Name:           ${PACKAGE_NAME}
 Version:        ${PACKAGE_VERSION}
@@ -341,7 +323,7 @@ Requires:       libglog.so.1()(64bit)
 Requires:       libjsoncpp.so.25()(64bit)
 Requires:       libxxhash.so.0()(64bit)
 Requires:       libyaml-cpp.so.0.7()(64bit)
-Requires:       liburing.so.2()(64bit)
+Requires:       liburing.so.2()(64bit)${NOF_REQUIRES}
 
 # Optional dependencies - RDMA support (required for network transport)
 Requires:       libibverbs.so.1()(64bit)
