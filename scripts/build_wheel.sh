@@ -13,11 +13,7 @@ OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
 # CMake build directory (default: build).  EP/PG extensions are staged under
 # ${BUILD_DIR}/ep_pg_staging when the project was built with -DWITH_EP=ON.
 BUILD_DIR="${BUILD_DIR:-build}"
-if [[ "${BUILD_DIR}" = /* ]]; then
-    BUILD_DIR_ABS="${BUILD_DIR}"
-else
-    BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
-fi
+BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
 echo "Building wheel for Python ${PYTHON_VERSION} with output directory ${OUTPUT_DIR}"
 
 # Ensure LD_LIBRARY_PATH includes /usr/local/lib
@@ -53,22 +49,6 @@ if compgen -G "${BUILD_DIR}/mooncake-integration/store.*.so" >/dev/null; then
 else
     echo "Skipping store.so (not built - likely WITH_STORE is set to OFF)"
 fi
-
-# Copy NoF helper binaries (only present when built with USE_NOF=ON)
-for nof_spec in \
-    "mooncake-store/src/nof_register:nof_register" \
-    "mooncake-store/src/nof_unregister:nof_unregister" \
-    "mooncake-store/src/vsegment_quota_planner:vsegment_quota_planner" \
-    "mooncake-store/benchmarks/kvtest/mooncake_kvtest:mooncake_kvtest"; do
-    nof_src="${BUILD_DIR}/${nof_spec%%:*}"
-    nof_dst="${nof_spec##*:}"
-    if [ -f "${nof_src}" ]; then
-        echo "Copying ${nof_dst}..."
-        cp "${nof_src}" "mooncake-wheel/mooncake/${nof_dst}"
-    else
-        echo "Skipping ${nof_dst} (not built - likely USE_NOF is set to OFF)"
-    fi
-done
 
 # Copy libmooncake_store.so to mooncake directory (only when BUILD_SHARED_LIBS is set)
 if [ -f ${BUILD_DIR}/mooncake-store/src/libmooncake_store.so ]; then
@@ -473,15 +453,6 @@ ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
     --exclude ascend_transport*.so \
     --exclude libaccl_barex.so* \
     --exclude liburma.so* \
-    --exclude liburma_common.so* \
-    --exclude librdmacm.so* \
-    --exclude libisal.so* \
-    --exclude libelf.so* \
-    --exclude libuuid.so* \
-    --exclude libaio.so* \
-    --exclude libfuse3.so* \
-    --exclude libbsd.so* \
-    --exclude libspdiag.so* \
     -w ${REPAIRED_DIR}/ --plat ${PLATFORM_TAG}
 
 # Inject CUDA extensions into the repaired wheel.  patchelf (used by auditwheel)
