@@ -10,7 +10,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <new>
 #include <sstream>
 #include <strings.h>
 
@@ -18,7 +17,7 @@
 #include "device/accelerator_registry.h"
 
 #if defined(USE_NOF_GPU_DIRECT)
-#include <cuda.h>
+#include "nof_cuda_pin.h"
 #endif
 
 namespace mooncake {
@@ -26,89 +25,6 @@ namespace mooncake {
 namespace {
 
 #if defined(USE_NOF_GPU_DIRECT)
-
-/// pin() 句柄：记录指针所属完整 CUDA allocation 及其 context。
-/// pin 不改变内存生命周期——I/O 完成前调用者必须持有 tensor，
-/// SPDK/URMA 注册仅在单次 I/O 窗口内存在。
-struct NofCudaPinHandle {
-    CUcontext ctx{nullptr};
-    CUdeviceptr alloc_base{0};
-    size_t alloc_size{0};
-    void *orig_addr{nullptr};
-};
-
-/// 解析 (addr, length) 所属的完整 CUDA allocation。PyTorch/vLLM 传入的
-/// pointer 可能只是 caching allocator 大块显存的一个子区间，不能假设它
-/// 就是 cudaMalloc() 的返回地址。
-int NofCudaPin(void *provider_ctx, void *addr, size_t length,
-               void **pin_handle) {
-    (void)provider_ctx;
-    if (addr == nullptr || pin_handle == nullptr) {
-        return -EINVAL;
-    }
-    CUcontext ctx = nullptr;
-    CUresult rc = cuPointerGetAttribute(&ctx, CU_POINTER_ATTRIBUTE_CONTEXT,
-                                        reinterpret_cast<CUdeviceptr>(addr));
-    if (rc == CUDA_SUCCESS && ctx == nullptr) {
-        // VMM allocations (cuMemCreate + cuMemMap, e.g. PyTorch caching
-        // allocator or the GeForce P2P hook) have no per-pointer context
-        // bookkeeping: cuPointerGetAttribute succeeds but returns NULL.
-        // Fall back to the current context so cuMemGetAddressRange and the
-        // peer-memory registration can proceed. Normal cuMemAlloc pointers
-        // return a non-NULL context and never take this branch.
-        CUresult grc = cuCtxGetCurrent(&ctx);
-        LOG(WARNING) << "NoF CUDA provider pin: pointer context NULL (VMM "
-                     << "allocation), fallback cuCtxGetCurrent rc="
-                     << static_cast<int>(grc) << " ctx=" << ctx;
-        if (grc != CUDA_SUCCESS || ctx == nullptr) {
-            return -EIO;
-        }
-    }
-    if (rc != CUDA_SUCCESS || ctx == nullptr) {
-        LOG(ERROR) << "NoF CUDA provider pin: cuPointerGetAttribute failed rc="
-                   << static_cast<int>(rc);
-        return -EIO;
-    }
-    rc = cuCtxPushCurrent(ctx);
-    if (rc != CUDA_SUCCESS) {
-        LOG(ERROR) << "NoF CUDA provider pin: cuCtxPushCurrent failed rc="
-                   << static_cast<int>(rc);
-        return -EIO;
-    }
-    CUdeviceptr base = 0;
-    size_t size = 0;
-    rc = cuMemGetAddressRange(&base, &size, reinterpret_cast<CUdeviceptr>(addr));
-    CUcontext popped = nullptr;
-    CUresult pop_rc = cuCtxPopCurrent(&popped);
-    if (rc != CUDA_SUCCESS || base == 0 || size == 0) {
-        LOG(ERROR) << "NoF CUDA provider pin: cuMemGetAddressRange failed rc="
-                   << static_cast<int>(rc);
-        return -EIO;
-    }
-    if (pop_rc != CUDA_SUCCESS) {
-        LOG(ERROR) << "NoF CUDA provider pin: cuCtxPopCurrent failed rc="
-                   << static_cast<int>(pop_rc);
-        return -EIO;
-    }
-    const auto address = reinterpret_cast<CUdeviceptr>(addr);
-    if (address < base || address - base >= size || length == 0 ||
-        length > size - (address - base)) {
-        LOG(ERROR) << "NoF CUDA provider pin: request outside owning range";
-        return -EIO;
-    }
-    auto *handle = new (std::nothrow) NofCudaPinHandle{
-        ctx, base, size, addr};
-    if (handle == nullptr) {
-        return -ENOMEM;
-    }
-    *pin_handle = handle;
-    return 0;
-}
-
-void NofCudaUnpin(void *provider_ctx, void *pin_handle) {
-    (void)provider_ctx;
-    delete static_cast<NofCudaPinHandle *>(pin_handle);
-}
 
 /// 导出完整 allocation 的 DMA-BUF fd；offset 为原始指针相对 allocation
 /// 起点的偏移（SPDK URMA 的 dmabuf 注册把 cfg.va 与该 offset 配对）。
@@ -212,6 +128,7 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
 #if defined(USE_NOF_GPU_DIRECT)
     // 进程级注册一次 CUDA provider（SPDK URMA 注册层据此 pin/export GPU 内存）
     if (!provider_registered_) {
+        static CudaPrimaryContexts primary_contexts;
         static const bool export_dmabuf_enabled =
             std::strcmp(GetRegModeFromEnv(), "dmabuf") == 0;
         static const struct spdk_nvme_urma_memory_provider provider = {
@@ -221,7 +138,7 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
             .unpin = NofCudaUnpin,
             .export_dmabuf =
                 export_dmabuf_enabled ? NofCudaExportDmabuf : nullptr,
-            .provider_ctx = nullptr,
+            .provider_ctx = &primary_contexts,
         };
         int rc = spdk_nvme_urma_register_memory_provider(&provider);
         if (rc != 0 && rc != -EEXIST) {

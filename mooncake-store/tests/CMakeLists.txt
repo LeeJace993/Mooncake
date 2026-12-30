@@ -15,6 +15,15 @@ function(add_store_test name)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+# Driver functions are supplied by the test, so no GPU is required.
+if(USE_NOF_GPU_DIRECT)
+  find_package(CUDAToolkit REQUIRED)
+  add_executable(nof_cuda_pin_test nof_cuda_pin_test.cpp)
+  target_include_directories(nof_cuda_pin_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(nof_cuda_pin_test PRIVATE glog gtest gtest_main pthread)
+  add_test(NAME nof_cuda_pin_test COMMAND nof_cuda_pin_test)
+endif()
+
 # Acceptance policy checks do not need hardware, SPDK, or the Store runtime.
 add_executable(stress_bench_validation_test stress_bench_validation_test.cpp)
 target_include_directories(stress_bench_validation_test
