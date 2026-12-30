@@ -2725,6 +2725,10 @@ std::vector<int> RealClient::batchIsExist(
         }
     }
     pt.End(0);
+    if (!mooncake::logging::ShouldSampleHiFreqLog(
+            mooncake::logging::CurrentTraceId())) {
+        return results;
+    }
     // S6 batch_is_exist 下沉层 MC_LOG 汇总+per-key（Q1b：入口层只 PerfPoint）
     // 字段：success+key（无 size/replica/endpoint，缺失不输出）
     std::ostringstream oss;
@@ -6335,6 +6339,10 @@ RealClient::batch_put_from_multi_buffers_internal(
     auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         t1 - t0).count();
     pt.End(result.empty() ? -1 : 0);
+    if (!mooncake::logging::ShouldSampleHiFreqLog(
+            mooncake::logging::CurrentTraceId())) {
+        return result;
+    }
     // S4 batch_put_from_multi_buffers 下沉层 MC_LOG 汇总+per-key（Q1b）
     // 字段：success+key+size（无 replica/endpoint，缺失不输出）
     size_t total_bytes = 0;
@@ -6426,8 +6434,10 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::vector<tl::expected<int64_t, ErrorCode>> results;
     results.reserve(num_keys);
     // Per-key replica/endpoint tracking for MC_LOG（Q1b：下沉层 per-key 全字段）
-    std::vector<std::string> per_key_replica_type(num_keys);
-    std::vector<std::string> per_key_endpoint(num_keys);
+    const bool log_details = mooncake::logging::ShouldSampleHiFreqLog(
+        mooncake::logging::CurrentTraceId());
+    std::vector<std::string> per_key_replica_type(log_details ? num_keys : 0);
+    std::vector<std::string> per_key_endpoint(log_details ? num_keys : 0);
     if (num_keys == 0) {
         pt.End(0);
         return results;
@@ -6485,13 +6495,13 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         const auto replica = *best_replica;
-        // Use the same replica names as the other get paths. DISK and
-        // VSEGMENT have no single endpoint, so that field stays absent.
-        const auto replica_info = DescribeReplicaForObservability(
-            replica, local_endpoints, client_->getClientId());
-        per_key_replica_type[i] = replica_info.type;
-        if (replica_info.remote_endpoint != "-") {
-            per_key_endpoint[i] = replica_info.remote_endpoint;
+        if (log_details) {
+            const auto replica_info = DescribeReplicaForObservability(
+                replica, local_endpoints, client_->getClientId());
+            per_key_replica_type[i] = replica_info.type;
+            if (replica_info.remote_endpoint != "-") {
+                per_key_endpoint[i] = replica_info.remote_endpoint;
+            }
         }
         const uint64_t total_size = calculate_total_size(replica);
         const auto &buffers = all_buffers[i];
@@ -6760,6 +6770,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         t1 - t0).count();
     pt.End(results.empty() ? -1 : 0);
+    if (!log_details) return results;
     // S5 batch_get_into_multi_buffers 下沉层 MC_LOG 汇总+per-key（Q1b）
     // 字段：success+key+size+replica+endpoint（缺失字段不输出）
     std::ostringstream oss;
