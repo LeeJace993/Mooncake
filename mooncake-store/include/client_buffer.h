@@ -140,6 +140,12 @@ std::vector<Slice> split_into_slices(void* buffer, size_t length);
  */
 uint64_t calculate_total_size(const Replica::Descriptor& replica);
 
+// Build destinations for BatchGet, bounded by the selected object's length.
+// NoF contiguity and VSegment layout checks belong to the transfer path.
+std::optional<std::vector<Slice>> BuildDirectReadSlices(
+    const Replica::Descriptor& replica, const std::vector<void*>& buffers,
+    const std::vector<size_t>& sizes);
+
 /**
  * @brief Allocate slices from a buffer handle based on replica descriptor
  * @param slices Output vector to store the allocated slices

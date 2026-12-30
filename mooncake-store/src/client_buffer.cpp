@@ -182,6 +182,29 @@ uint64_t calculate_total_size(const Replica::Descriptor& replica) {
     return total_length;
 }
 
+std::optional<std::vector<Slice>> BuildDirectReadSlices(
+    const Replica::Descriptor& replica, const std::vector<void*>& buffers,
+    const std::vector<size_t>& sizes) {
+    if ((!replica.is_memory_replica() && !replica.is_nof_replica() &&
+         !replica.is_vsegment_replica()) ||
+        buffers.size() != sizes.size()) {
+        return std::nullopt;
+    }
+
+    uint64_t remaining = calculate_total_size(replica);
+    std::vector<Slice> slices;
+    slices.reserve(buffers.size());
+    for (size_t i = 0; i < buffers.size() && remaining != 0; ++i) {
+        if (sizes[i] == 0) continue;
+        if (!buffers[i]) return std::nullopt;
+        const size_t length = std::min<uint64_t>(sizes[i], remaining);
+        slices.push_back({buffers[i], length});
+        remaining -= length;
+    }
+    if (remaining != 0) return std::nullopt;
+    return slices;
+}
+
 int allocateSlices(std::vector<Slice>& slices,
                    const Replica::Descriptor& replica, void* buffer_ptr) {
     if (replica.is_disk_replica()) {

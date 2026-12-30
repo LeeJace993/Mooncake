@@ -6477,9 +6477,6 @@ RealClient::batch_get_into_multi_buffers_internal(
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
             continue;
         }
-        // Select the best replica using the shared policy. This multi-buffer
-        // implementation still rejects direct replica classes other than
-        // MEMORY below.
         const auto *best_replica =
             SelectBestReplica(query_result_values.replicas, local_endpoints);
         if (!best_replica) {
@@ -6496,30 +6493,17 @@ RealClient::batch_get_into_multi_buffers_internal(
         if (replica_info.remote_endpoint != "-") {
             per_key_endpoint[i] = replica_info.remote_endpoint;
         }
-        uint64_t total_size = calculate_total_size(replica);
-        const auto &sizes = all_sizes[i];
-        uint64_t dst_total_size = 0;
-        for (auto &size : sizes) {
-            dst_total_size += size;
-        }
-        if (dst_total_size < total_size) {
-            LOG(ERROR) << "Buffer too small for key '" << key
-                       << "': required=" << total_size
-                       << ", available=" << dst_total_size;
-            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
-            continue;
-        }
-        // Create slices for this key's buffer
+        const uint64_t total_size = calculate_total_size(replica);
         const auto &buffers = all_buffers[i];
-        std::vector<Slice> key_slices;
-        key_slices.reserve(buffers.size());
-        if (replica.is_memory_replica()) {
-            // MEMORY: RDMA from remote memory directly to GPU (GPUDirect).
-            for (size_t j = 0; j < buffers.size(); ++j) {
-                key_slices.emplace_back(Slice{buffers[j], sizes[j]});
+        const auto &sizes = all_sizes[i];
+        if (replica.is_local_disk_replica() || replica.is_disk_replica()) {
+            uint64_t dst_total_size = 0;
+            for (auto size : sizes) dst_total_size += size;
+            if (buffers.size() != sizes.size() || dst_total_size < total_size) {
+                LOG(ERROR) << "Invalid disk read buffers for key: " << key;
+                results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+                continue;
             }
-        } else if (replica.is_local_disk_replica() ||
-                   replica.is_disk_replica()) {
             // LOCAL_DISK: GPU buffers passed directly as scatter-gather slices
             // (zero-copy). DISK: file I/O cannot write to GPU memory; temp CPU
             // buffer used at read time.
@@ -6534,8 +6518,11 @@ RealClient::batch_get_into_multi_buffers_internal(
                             .is_local_disk = replica.is_local_disk_replica()});
             results.emplace_back(static_cast<int64_t>(total_size));
             continue;
-        } else {
-            LOG(ERROR) << "Unsupported replica type for key: " << key;
+        }
+
+        auto key_slices = BuildDirectReadSlices(replica, buffers, sizes);
+        if (!key_slices) {
+            LOG(ERROR) << "Invalid direct read buffers for key: " << key;
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
             continue;
         }
@@ -6544,7 +6531,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             {.key = key,
              .original_index = i,
              .query_result = FilterQueryResult(query_result_values, replica),
-             .slices = std::move(key_slices),
+             .slices = std::move(*key_slices),
              .total_size = total_size});
         // Set success result (actual bytes transferred)
         results.emplace_back(static_cast<int64_t>(total_size));
@@ -6555,7 +6542,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         return results;
     }
 
-    // ---- Memory/Disk replica: existing BatchGet path ----
+    // MEMORY, NOF_SSD and VSEGMENT use the selected replica in BatchGet.
     if (!valid_operations.empty()) {
         std::vector<std::string> batch_keys;
         std::vector<QueryResult> batch_query_results;

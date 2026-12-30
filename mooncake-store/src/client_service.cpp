@@ -2065,13 +2065,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
     if (prefer_alloc_in_same_node) {
         // The same-node fast path batches direct memory handles by endpoint.
-        // VSegment replicas need view expansion first, so use the general
-        // parallel path when a batch contains one.
+        // Use the general path for NoF submission and VSegment expansion.
         for (const auto& query_result : query_results) {
             Replica::Descriptor replica;
             if (FindFirstCompleteReplica(query_result.replicas, replica) ==
                     ErrorCode::OK &&
-                replica.is_vsegment_replica()) {
+                (replica.is_nof_replica() || replica.is_vsegment_replica())) {
                 prefer_alloc_in_same_node = false;
                 break;
             }

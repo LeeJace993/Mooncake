@@ -7,6 +7,8 @@
 
 #include "replica_selection.h"
 
+#include "client_buffer.h"
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -233,6 +235,52 @@ TEST_F(ReplicaSelectionTest, PickBestRemoteMemoryCanFindNoCandidate) {
 }
 
 // --- Non-MEMORY fallbacks: preserve the complete historical policy -------
+
+TEST_F(ReplicaSelectionTest, MultiBufferReadUsesSelectedNoFObjectLength) {
+    std::vector<Replica::Descriptor> replicas = {MakeDisk("/data"),
+                                                 MakeNoF("node4")};
+    const auto* replica = SelectBestReplica(replicas, {"node1"});
+    ASSERT_NE(replica, nullptr);
+    ASSERT_TRUE(replica->is_nof_replica());
+
+    char dst[2048];
+    auto single = BuildDirectReadSlices(*replica, {dst}, {sizeof(dst)});
+    ASSERT_TRUE(single);
+    ASSERT_EQ(single->size(), 1u);
+    EXPECT_EQ(single->front().ptr, dst);
+    EXPECT_EQ(single->front().size, 1024u);
+
+    auto split = BuildDirectReadSlices(*replica, {dst, dst + 512}, {512, 1024});
+    ASSERT_TRUE(split);
+    ASSERT_EQ(split->size(), 2u);
+    EXPECT_EQ(split->front().size, 512u);
+    EXPECT_EQ(split->back().ptr, dst + 512);
+    EXPECT_EQ(split->back().size, 512u);
+}
+
+TEST_F(ReplicaSelectionTest, DirectReadPreservesScatterDestinations) {
+    auto vs = MakeNoF("node4");
+    vs.descriptor_variant = VSegmentDescriptor{"p", "v", 128, 1024, "op"};
+    char dst[2048];
+    for (const auto& replica : {vs, MakeMemory("node1", "ub")}) {
+        auto slices =
+            BuildDirectReadSlices(replica, {dst, dst + 1024}, {512, 512});
+        ASSERT_TRUE(slices);
+        ASSERT_EQ(slices->size(), 2u);
+        EXPECT_EQ(slices->front().ptr, dst);
+        EXPECT_EQ(slices->back().ptr, dst + 1024);
+    }
+}
+
+TEST_F(ReplicaSelectionTest, DirectReadRejectsInvalidBuffersAndDiskReplicas) {
+    const auto nof = MakeNoF("node4");
+    char dst[1024];
+    EXPECT_FALSE(BuildDirectReadSlices(nof, {dst}, {}));
+    EXPECT_FALSE(BuildDirectReadSlices(nof, {dst}, {1023}));
+    EXPECT_FALSE(BuildDirectReadSlices(nof, {nullptr}, {1024}));
+    EXPECT_FALSE(BuildDirectReadSlices(MakeDisk("/data"), {dst}, {1024}));
+    EXPECT_FALSE(BuildDirectReadSlices(MakeLocalDisk("node4"), {dst}, {1024}));
+}
 
 TEST_F(ReplicaSelectionTest, LocalNoFPrecedesRemoteNoF) {
     std::unordered_set<std::string> local = {"nodeB"};
