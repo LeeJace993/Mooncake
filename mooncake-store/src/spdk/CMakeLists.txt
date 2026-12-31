@@ -7,6 +7,7 @@ set(SPDK_WRAPPER_SOURCES
 if(USE_NOF_URMA)
   list(APPEND SPDK_WRAPPER_SOURCES
       ${CMAKE_CURRENT_SOURCE_DIR}/nof_memory_domain.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/nof_whole_pool_registrar.cpp
   )
 endif()
 

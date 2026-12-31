@@ -58,6 +58,7 @@
 // Modified By Yida (v3): NoF GPU Direct 内存识别
 #if defined(USE_NOF) && defined(USE_NOF_URMA)
 #include "spdk/nof_memory_domain.h"
+#include "nof_whole_pool_registrar.h"
 #endif
 #ifdef USE_UB
 #include "ub_allocator.h"
@@ -474,6 +475,41 @@ inline bool NofEndpointIsUrma(const std::string &te_endpoint) {
 inline bool NofGpuStagingFallbackEnabled() {
     const char *v = std::getenv("MC_NOF_GPU_STAGING_FALLBACK");
     return v != nullptr && std::string(v) == "1";
+}
+
+// 整池注册（MC_NOF_WHOLE_POOL_REGISTER=1）：vLLM 连接器启动时用 KV cache
+// 的 base/size 调用 register_buffer，这里顺势把整块显存按每个已挂载的 URMA
+// NoF 段注册一次，之后每个 NoF I/O 不再各自注册显存。尽力而为：master 尚未
+// 挂载段或注册失败都只记日志，首次 NoF I/O 会经同一 registrar 再试一次，
+// 不会让 register_buffer 失败。
+inline void RegisterNofWholePoolForBuffer(RealClient &client, void *buffer,
+                                          size_t size) {
+    auto &registrar = NofWholePoolRegistrar::Instance();
+    if (!registrar.enabled()) return;
+    auto segments = client.GetAllNoFSegments();
+    if (!segments) {
+        LOG(WARNING) << "NoF whole-pool: cannot list NoF segments ("
+                     << toString(segments.error())
+                     << "); retrying on the first NoF I/O";
+        return;
+    }
+    if (segments->empty()) {
+        LOG(WARNING) << "NoF whole-pool: master has no mounted NoF segment; "
+                        "retrying on the first NoF I/O";
+        return;
+    }
+    for (const auto &segment : *segments) {
+        const auto result =
+            registrar.EnsureRegistered(segment.te_endpoint, buffer, size);
+        if (result == NofWholePoolResult::kNotCuda) {
+            // 非 CUDA 显存的 buffer 保持原有路径，不需要整池注册。
+            VLOG(1) << "NoF whole-pool register_buffer segment=" << segment.name
+                    << " result=" << NofWholePoolResultName(result);
+            continue;
+        }
+        LOG(INFO) << "NoF whole-pool register_buffer segment=" << segment.name
+                  << " result=" << NofWholePoolResultName(result);
+    }
 }
 #endif
 
@@ -3996,6 +4032,9 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
         registered_buffer_sizes_[buffer] = size;
     }
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    RegisterNofWholePoolForBuffer(*this, buffer, size);
+#endif
     return result;
 }
 

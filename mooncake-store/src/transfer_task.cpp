@@ -28,6 +28,9 @@
 #ifdef USE_NOF
 #include "spdk/spdk_wrapper.h"
 #endif
+#ifdef USE_NOF_URMA
+#include "nof_whole_pool_registrar.h"
+#endif
 
 namespace {
 bool IsTruthyEnv(const char* value) {
@@ -3098,6 +3101,14 @@ std::optional<TransferFuture> TransferSubmitter::submitSpdkNofOperation(
 
     if (size / block_size > static_cast<size_t>(std::numeric_limits<int>::max()))
         return std::nullopt;
+#ifdef USE_NOF_URMA
+    // 整池注册（MC_NOF_WHOLE_POOL_REGISTER=1）：已有覆盖本 buffer 的 region
+    // 时直接命中，SPDK 跳过 per-I/O 显存注册、target 只 import 一次；未启用
+    // 或 buffer 不是 CUDA 显存时是空操作。register_buffer 已注册过的整块
+    // 显存在这里只是查表，不会重复注册。
+    NofWholePoolRegistrar::Instance().EnsureRegistered(
+        handle.transport_endpoint_, ptr, size);
+#endif
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     const bool track_timing = ShouldSampleStoreTransferDiagnostics(trace_id) ||
                               GetSpdkNofSlowTraceThresholdUs() > 0;

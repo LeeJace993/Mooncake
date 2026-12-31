@@ -24,6 +24,15 @@ if(USE_NOF_GPU_DIRECT)
   add_test(NAME nof_cuda_pin_test COMMAND nof_cuda_pin_test)
 endif()
 
+# Whole-pool registrar bookkeeping runs with injected functions: no GPU, SPDK,
+# or Store runtime is required.
+add_executable(nof_whole_pool_registrar_test nof_whole_pool_registrar_test.cpp)
+target_include_directories(nof_whole_pool_registrar_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(nof_whole_pool_registrar_test PRIVATE glog gtest
+                                                       gtest_main pthread)
+add_test(NAME nof_whole_pool_registrar_test COMMAND nof_whole_pool_registrar_test)
+
 # Acceptance policy checks do not need hardware, SPDK, or the Store runtime.
 add_executable(stress_bench_validation_test stress_bench_validation_test.cpp)
 target_include_directories(stress_bench_validation_test
