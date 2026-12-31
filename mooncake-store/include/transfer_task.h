@@ -579,6 +579,8 @@ struct SpdkNofTask {
 // 所有 sub_task 共用）；host 时 type=kHost、domain 可能为 system domain
 #ifdef USE_NOF_URMA
     NofBufferInfo buffer_info;
+    // The task outlives every split I/O, including queued and aborted work.
+    std::shared_ptr<void> pool_lease;
 #endif
 
     SpdkNofTask(nof_seg_handle* handle, void* buf, uint64_t off, uint32_t len,

@@ -4,6 +4,7 @@
  */
 #include "spdk/nof_memory_domain.h"
 #include "nof_gpu_direct_report.h"
+#include "nof_memory_pool.h"
 
 #include <glog/logging.h>
 
@@ -81,6 +82,7 @@ const char *GetRegModeFromEnv() {
     // MC_NOF_GPU_REG_MODE: dmabuf（默认，尝试 DMA-BUF export，失败由 SPDK
     // 回退 peer-memory 注册）| peer（直接走 peer-memory 注册）
     const char *mode = std::getenv("MC_NOF_GPU_REG_MODE");
+    if (NofWholePoolStrict()) return "peer";
     return (mode != nullptr && strcasecmp(mode, "peer") == 0) ? "peer"
                                                               : "dmabuf";
 }
@@ -128,6 +130,12 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
 #if defined(USE_NOF_GPU_DIRECT)
     // 进程级注册一次 CUDA provider（SPDK URMA 注册层据此 pin/export GPU 内存）
     if (!provider_registered_) {
+        const char *mode = std::getenv("MC_NOF_GPU_REG_MODE");
+        if (NofWholePoolStrict() && mode && strcasecmp(mode, "peer") != 0) {
+            error = "strict NoF whole-pool requires MC_NOF_GPU_REG_MODE=peer";
+            LOG(ERROR) << error;
+            return nullptr;
+        }
         static CudaPrimaryContexts primary_contexts;
         static const bool export_dmabuf_enabled =
             std::strcmp(GetRegModeFromEnv(), "dmabuf") == 0;
@@ -141,7 +149,8 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
             .provider_ctx = &primary_contexts,
         };
         int rc = spdk_nvme_urma_register_memory_provider(&provider);
-        if (rc != 0 && rc != -EEXIST) {
+        // SPDK cannot tell us which callbacks an existing provider uses.
+        if (rc != 0 && (rc != -EEXIST || !export_dmabuf_enabled)) {
             error = "spdk_nvme_urma_register_memory_provider failed rc=" +
                     std::to_string(rc);
             LOG(ERROR) << "NoF GPU Direct: " << error;

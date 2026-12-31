@@ -474,42 +474,27 @@ inline bool NofEndpointIsUrma(const std::string &te_endpoint) {
 // SSD→host→GPU 拷贝），并计入回退指标。
 inline bool NofGpuStagingFallbackEnabled() {
     const char *v = std::getenv("MC_NOF_GPU_STAGING_FALLBACK");
-    return v != nullptr && std::string(v) == "1";
+    return !NofWholePoolStrict() && v != nullptr && std::string(v) == "1";
 }
 
-// 整池注册（MC_NOF_WHOLE_POOL_REGISTER=1）：vLLM 连接器启动时用 KV cache
-// 的 base/size 调用 register_buffer，这里顺势把整块显存按每个已挂载的 URMA
-// NoF 段注册一次，之后每个 NoF I/O 不再各自注册显存。尽力而为：master 尚未
-// 挂载段或注册失败都只记日志，首次 NoF I/O 会经同一 registrar 再试一次，
-// 不会让 register_buffer 失败。
-inline void RegisterNofWholePoolForBuffer(RealClient &client, void *buffer,
-                                          size_t size) {
+// Prewarm known endpoints. The first submission still has to acquire a
+// lease, so a late mount cannot bypass the registration requirement.
+bool PrewarmNofPool(RealClient &client, void *buffer, size_t size) {
     auto &registrar = NofWholePoolRegistrar::Instance();
-    if (!registrar.enabled()) return;
     auto segments = client.GetAllNoFSegments();
-    if (!segments) {
-        LOG(WARNING) << "NoF whole-pool: cannot list NoF segments ("
-                     << toString(segments.error())
-                     << "); retrying on the first NoF I/O";
-        return;
-    }
-    if (segments->empty()) {
-        LOG(WARNING) << "NoF whole-pool: master has no mounted NoF segment; "
-                        "retrying on the first NoF I/O";
-        return;
+    if (!segments || segments->empty()) {
+        LOG(WARNING) << "NoF whole-pool: no segment list; deferring to I/O";
+        return true;
     }
     for (const auto &segment : *segments) {
-        const auto result =
-            registrar.EnsureRegistered(segment.te_endpoint, buffer, size);
-        if (result == NofWholePoolResult::kNotCuda) {
-            // 非 CUDA 显存的 buffer 保持原有路径，不需要整池注册。
-            VLOG(1) << "NoF whole-pool register_buffer segment=" << segment.name
-                    << " result=" << NofWholePoolResultName(result);
-            continue;
-        }
+        std::shared_ptr<void> lease;
+        auto result =
+            registrar.Acquire(segment.te_endpoint, buffer, size, lease);
         LOG(INFO) << "NoF whole-pool register_buffer segment=" << segment.name
                   << " result=" << NofWholePoolResultName(result);
+        if (!registrar.CanSubmit(result)) return false;
     }
+    return true;
 }
 #endif
 
@@ -1615,9 +1600,20 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_dummy_client_monitor();
     stop_http_server();
 
+    std::lock_guard<std::mutex> lifecycle(buffer_lifecycle_mutex_);
     if (!client_) {
         // Not initialized or already cleaned; treat as success for idempotence
         return {};
+    }
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    for (auto *ptr : nof_tracked_buffers_) {
+        NofWholePoolRegistrar::Instance().Untrack(ptr);
+    }
+    nof_tracked_buffers_.clear();
+#endif
+    {
+        std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        registered_buffer_sizes_.clear();
     }
     if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
         protocol != "cxl") {
@@ -4019,22 +4015,39 @@ std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     void *buffer, size_t size) {
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
+    std::lock_guard<std::mutex> lifecycle(buffer_lifecycle_mutex_);
+    if (!client_ || closed_.load()) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    if (nof_tracked_buffers_.count(buffer))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+#endif
     auto result = client_->RegisterLocalMemory(buffer, size, kWildcardLocation,
                                                false, true);
-    if (!result) {
-        return result;
+    if (!result) return result;
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    auto &registrar = NofWholePoolRegistrar::Instance();
+    const auto status = registrar.Track(buffer, size);
+    const bool tracked = status == NofWholePoolResult::kRegistered;
+    if (!registrar.CanSubmit(status) ||
+        (tracked && !PrewarmNofPool(*this, buffer, size))) {
+        if (tracked) registrar.Untrack(buffer);
+        LOG(ERROR) << "NoF whole-pool rejected register_buffer ptr=" << buffer
+                   << " size=" << size
+                   << " track=" << NofWholePoolResultName(status);
+        if (!client_->unregisterLocalMemory(buffer, true)) {
+            LOG(ERROR) << "Failed to roll back local registration ptr="
+                       << buffer;
+        }
+        return tl::unexpected(ErrorCode::TRANSFER_FAIL);
     }
+    if (tracked) nof_tracked_buffers_.insert(buffer);
+#endif
     {
         std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
         registered_buffer_sizes_[buffer] = size;
     }
-#if defined(USE_NOF) && defined(USE_NOF_URMA)
-    RegisterNofWholePoolForBuffer(*this, buffer, size);
-#endif
     return result;
 }
 
@@ -4057,10 +4070,15 @@ int RealClient::register_buffer(void *buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void *buffer) {
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
+    std::lock_guard<std::mutex> lifecycle(buffer_lifecycle_mutex_);
+    if (!client_ || closed_.load()) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    if (nof_tracked_buffers_.erase(buffer)) {
+        NofWholePoolRegistrar::Instance().Untrack(buffer);
+    }
+#endif
     auto unregister_result = client_->unregisterLocalMemory(buffer, true);
     if (!unregister_result) {
         LOG(ERROR) << "Unregister buffer failed with error: "
@@ -6378,6 +6396,12 @@ RealClient::batch_put_from_multi_buffers_internal(
     auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         t1 - t0).count();
     pt.End(result.empty() ? -1 : 0);
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    if (NofWholePoolStrict()) {
+        LOG_EVERY_N(INFO, 64)
+            << "NoF KV put cumulative " << NofGpuDirectAcceptanceReport();
+    }
+#endif
     if (!mooncake::logging::ShouldSampleHiFreqLog(
             mooncake::logging::CurrentTraceId())) {
         return result;
@@ -6809,6 +6833,12 @@ RealClient::batch_get_into_multi_buffers_internal(
     auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         t1 - t0).count();
     pt.End(results.empty() ? -1 : 0);
+#if defined(USE_NOF) && defined(USE_NOF_URMA)
+    if (NofWholePoolStrict()) {
+        LOG_EVERY_N(INFO, 64)
+            << "NoF KV get cumulative " << NofGpuDirectAcceptanceReport();
+    }
+#endif
     if (!log_details) return results;
     // S5 batch_get_into_multi_buffers 下沉层 MC_LOG 汇总+per-key（Q1b）
     // 字段：success+key+size+replica+endpoint（缺失字段不输出）

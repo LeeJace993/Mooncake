@@ -1103,7 +1103,9 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
                         task->timing->buffer_resolve_us = ElapsedMicros(
                             resolve_started, std::chrono::steady_clock::now());
                     }
-                    if (task->buffer_info.type == NofMemoryType::kError ||
+                    if ((NofWholePoolStrict() &&
+                         task->buffer_info.type != NofMemoryType::kCuda) ||
+                        task->buffer_info.type == NofMemoryType::kError ||
                         task->buffer_info.type ==
                             NofMemoryType::kNotSupported) {
                         LOG(ERROR) << "NoF buffer resolve failed type="
@@ -3102,12 +3104,17 @@ std::optional<TransferFuture> TransferSubmitter::submitSpdkNofOperation(
     if (size / block_size > static_cast<size_t>(std::numeric_limits<int>::max()))
         return std::nullopt;
 #ifdef USE_NOF_URMA
-    // 整池注册（MC_NOF_WHOLE_POOL_REGISTER=1）：已有覆盖本 buffer 的 region
-    // 时直接命中，SPDK 跳过 per-I/O 显存注册、target 只 import 一次；未启用
-    // 或 buffer 不是 CUDA 显存时是空操作。register_buffer 已注册过的整块
-    // 显存在这里只是查表，不会重复注册。
-    NofWholePoolRegistrar::Instance().EnsureRegistered(
-        handle.transport_endpoint_, ptr, size);
+    auto& registrar = NofWholePoolRegistrar::Instance();
+    std::shared_ptr<void> pool_lease;
+    const auto registration =
+        registrar.Acquire(handle.transport_endpoint_, ptr, size, pool_lease);
+    if (!registrar.CanSubmit(registration)) {
+        LOG_FIRST_N(ERROR, 5)
+            << "NoF whole-pool refused I/O endpoint="
+            << handle.transport_endpoint_
+            << " result=" << NofWholePoolResultName(registration);
+        return std::nullopt;
+    }
 #endif
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     const bool track_timing = ShouldSampleStoreTransferDiagnostics(trace_id) ||
@@ -3116,6 +3123,9 @@ std::optional<TransferFuture> TransferSubmitter::submitSpdkNofOperation(
         std::make_shared<SpdkNofOperationState>(trace_id, track_timing);
     SpdkNofTask task(seg_handle, ptr, handle.buffer_address_ / block_size,
                      size / block_size, op_code, state);
+#ifdef USE_NOF_URMA
+    task.pool_lease = std::move(pool_lease);
+#endif
     if (task.timing && vsegment_op_id) {
         task.timing->vsegment_op_id = vsegment_op_id;
         task.timing->vsegment_child_index = child_index;

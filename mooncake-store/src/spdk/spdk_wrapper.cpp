@@ -475,10 +475,14 @@ void SpdkWrapper::DrainFailedNofSegment(nof_seg_handle *seg) {
 void SpdkWrapper::DrainFailedIoLane(nof_io_lane *lane) {
     if (!lane) return;
     MarkIoLaneFailed(lane);
-    if (!lane->qpair) return;
-    auto* qpair = lane->qpair;
-    lane->qpair = nullptr;
-    spdk_nvme_ctrlr_free_io_qpair(qpair);
+    spdk_nvme_qpair *qpair;
+    {
+        // Registration borrows the qpair's URMA context under this lock.
+        std::lock_guard<std::mutex> lock(lane->segment->lanes_mutex);
+        qpair = lane->qpair;
+        lane->qpair = nullptr;
+    }
+    if (qpair) spdk_nvme_ctrlr_free_io_qpair(qpair);
 }
 
 #ifdef USE_NOF_URMA
@@ -513,32 +517,32 @@ std::shared_ptr<void> RegisterNofMemoryPool(const std::string& endpoint,
     }
     const auto type = info.type == NofMemoryType::kCuda
                           ? SPDK_NVME_URMA_MEM_CUDA : SPDK_NVME_URMA_MEM_HOST;
-    const auto& registration_lane = segment->io_lanes.front();
-    if (!registration_lane || !registration_lane->qpair) {
-        LOG(ERROR) << "NoF whole-pool registration found no available lane "
-                   << "endpoint=" << endpoint;
-        return {};
+    const bool strict = NofWholePoolStrict();
+    if (strict && info.type != NofMemoryType::kCuda) return {};
+    // SPDK shares one region across qpairs with the same URMA context.
+    // In strict mode acquire one reference for each lane, including lanes
+    // which may use a different context. Roll back partial sets via RAII.
+    auto regions = std::make_shared<std::vector<std::shared_ptr<void>>>();
+    std::lock_guard<std::mutex> guard(segment->lanes_mutex);
+    for (const auto &lane : segment->io_lanes) {
+        if (!lane || !lane->healthy.load() || !lane->qpair) return {};
+        spdk_nvme_urma_memory_region *region = nullptr;
+        const int rc = spdk_nvme_urma_register_memory_for_qpair(
+            lane->qpair, buffer, size, type, &region);
+        if (rc != 0 || !region) {
+            LOG(ERROR) << "NoF whole-pool registration failed endpoint="
+                       << endpoint << " buffer=" << buffer << " size=" << size
+                       << " lane=" << lane->index << " rc=" << rc;
+            return {};
+        }
+        regions->push_back(
+            std::shared_ptr<void>(region, spdk_nvme_urma_unregister_memory));
+        if (!strict) break;
     }
-    spdk_nvme_urma_memory_region* region = nullptr;
-    const int rc = spdk_nvme_urma_register_memory_for_qpair(
-        registration_lane->qpair, buffer, size, type, &region);
-    if (rc != 0 || !region) {
-        LOG(ERROR) << "NoF whole-pool registration failed endpoint="
-                   << endpoint << " buffer=" << buffer << " size=" << size
-                   << " rc=" << rc;
-        return {};
-    }
-    // SPDK's URMA region registry is keyed by the shared urma_context, so all
-    // qpairs on the same NIC reuse this region. Registering the same buffer
-    // once per lane would add duplicate registry entries without improving
-    // coverage.
-    LOG(INFO) << "NoF whole-pool registered endpoint=" << endpoint
-              << " shared_by_lanes=" << segment->io_lanes.size()
-              << " buffer=" << buffer << " size=" << size;
-    return {region, [](void* value) {
-        spdk_nvme_urma_unregister_memory(
-            static_cast<spdk_nvme_urma_memory_region*>(value));
-    }};
+    LOG(INFO) << "NoF whole-pool acquired endpoint=" << endpoint
+              << " lane_refs=" << regions->size() << " buffer=" << buffer
+              << " size=" << size;
+    return regions;
 #else
     (void)endpoint;
     (void)buffer;

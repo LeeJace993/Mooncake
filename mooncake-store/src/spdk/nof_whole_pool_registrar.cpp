@@ -51,17 +51,18 @@ bool ResolveCudaAllocation(void *, size_t, void **, size_t *) { return false; }
 }  // namespace
 
 NofWholePoolRegistrar &NofWholePoolRegistrar::Instance() {
-    // Intentionally leaked: releasing the regions during static destruction
-    // can race with SPDK teardown. The kernel reclaims them at process exit.
+    // Keep the registry itself valid during static teardown. RealClient
+    // drains and removes its regions on unregister_buffer and close.
     static auto *instance = new NofWholePoolRegistrar(
         ResolveCudaAllocation, RegisterNofMemoryPool, WholePoolEnabledFromEnv(),
-        NofWholePoolRegistrationAvailable());
+        NofWholePoolRegistrationAvailable(), NofWholePoolStrict());
     static const bool logged = [] {
         LOG(INFO) << "NoF whole-pool registration "
                   << (instance->enabled()
                           ? "enabled"
                           : "disabled (set MC_NOF_WHOLE_POOL_REGISTER=1 to "
                             "enable)")
+                  << " strict=" << instance->strict()
                   << " spdk_whole_pool_available="
                   << (instance->available_ ? 1 : 0);
         return true;

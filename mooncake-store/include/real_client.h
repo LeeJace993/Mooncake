@@ -907,6 +907,10 @@ class RealClient : public PyClient {
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
 
+    // Serialize registration/rollback against unregister and close without
+    // blocking the read-side buffer lookup during a potentially slow drain.
+    std::mutex buffer_lifecycle_mutex_;
+    std::unordered_set<void *> nof_tracked_buffers_;
     mutable std::shared_mutex registered_buffer_mutex_;
     std::unordered_map<void *, size_t> registered_buffer_sizes_;
     std::optional<WritableBufferRegion> local_buffer_region_;

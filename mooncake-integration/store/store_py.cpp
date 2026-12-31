@@ -12,6 +12,9 @@
 #include "pyclient.h"
 #include "dummy_client.h"
 #include "real_client.h"
+#ifdef USE_NOF_GPU_DIRECT
+#include "nof_memory_pool.h"
+#endif
 #include "types.h"
 #include "memory_alloc.h"
 #include "ssd_register_client.h"
@@ -1769,6 +1772,13 @@ class MooncakeDistributedNoFRegisterPyWrapper {
 };
 
 PYBIND11_MODULE(store, m) {
+    // Build capability only. The CUDA provider and each endpoint are
+    // validated later when vLLM registers its KV buffer.
+#ifdef USE_NOF_GPU_DIRECT
+    m.attr("_nof_strict_pool_supported") = NofWholePoolRegistrationAvailable();
+#else
+    m.attr("_nof_strict_pool_supported") = false;
+#endif
     m.def("_serialize_tensor", &serialize_tensor_metadata,
           "Inspect a torch tensor as Mooncake tensor metadata, data pointer, "
           "size, and owner.");

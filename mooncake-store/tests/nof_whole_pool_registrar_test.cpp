@@ -6,6 +6,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -71,38 +73,48 @@ struct Backend {
 
 void *At(size_t offset) { return reinterpret_cast<void *>(kBase + offset); }
 
+// Simulate a completed synchronous transfer. Async tests retain the lease.
+NofWholePoolResult Submit(NofWholePoolRegistrar &registrar,
+                          const std::string &endpoint, void *ptr, size_t size) {
+    std::shared_ptr<void> lease;
+    return registrar.Acquire(endpoint, ptr, size, lease);
+}
 }  // namespace
 
 TEST(NofWholePoolRegistrar, RegistersAllocationOnceForSubRanges) {
     Backend backend;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
                                     true, true);
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
 
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
               NofWholePoolResult::kRegistered);
     EXPECT_EQ(backend.register_calls.load(), 1);
     EXPECT_EQ(backend.range_calls.load(), 1);
 
     // A different slice of the same allocation hits the covering region
     // without touching the backend.
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(8 * kBlock), kBlock),
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(8 * kBlock), kBlock),
               NofWholePoolResult::kRegistered);
     EXPECT_EQ(backend.register_calls.load(), 1);
     EXPECT_EQ(backend.range_calls.load(), 1);
-    EXPECT_EQ(registrar.RegistrationCount(), 1u);
+    EXPECT_EQ(backend.LiveTokens(), 1u);
 }
 
 TEST(NofWholePoolRegistrar, SeparateEndpointsRegisterSeparately) {
     Backend backend;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
                                     true, true);
-
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
               NofWholePoolResult::kRegistered);
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs2, At(0), kBlock),
+
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
+              NofWholePoolResult::kRegistered);
+    EXPECT_EQ(Submit(registrar, kUrmaNs2, At(0), kBlock),
               NofWholePoolResult::kRegistered);
     EXPECT_EQ(backend.register_calls.load(), 2);
-    EXPECT_EQ(registrar.RegistrationCount(), 2u);
+    EXPECT_EQ(backend.LiveTokens(), 2u);
 }
 
 TEST(NofWholePoolRegistrar, DisabledDoesNotTouchBackend) {
@@ -110,7 +122,7 @@ TEST(NofWholePoolRegistrar, DisabledDoesNotTouchBackend) {
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
                                     false, true);
 
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
               NofWholePoolResult::kDisabled);
     EXPECT_EQ(backend.range_calls.load(), 0);
     EXPECT_EQ(backend.register_calls.load(), 0);
@@ -121,7 +133,7 @@ TEST(NofWholePoolRegistrar, UnavailableDoesNotTouchBackend) {
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
                                     true, false);
 
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
               NofWholePoolResult::kUnavailable);
     EXPECT_EQ(backend.range_calls.load(), 0);
     EXPECT_EQ(backend.register_calls.load(), 0);
@@ -131,65 +143,77 @@ TEST(NofWholePoolRegistrar, NonUrmaEndpointIsSkipped) {
     Backend backend;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
                                     true, true);
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
 
-    EXPECT_EQ(registrar.EnsureRegistered(kRdma, At(0), kBlock),
+    EXPECT_EQ(Submit(registrar, kRdma, At(0), kBlock),
               NofWholePoolResult::kNotUrma);
-    EXPECT_EQ(backend.range_calls.load(), 0);
+    EXPECT_EQ(backend.range_calls.load(), 1);
     EXPECT_EQ(backend.register_calls.load(), 0);
 }
 
-TEST(NofWholePoolRegistrar, NonCudaBufferIsSkipped) {
+TEST(NofWholePoolRegistrar, StrictRejectsMissingOrUnknownBuffers) {
     Backend backend;
-    backend.range_ok = false;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
-                                    true, true);
-
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
-              NofWholePoolResult::kNotCuda);
+                                    true, true, true);
+    EXPECT_FALSE(
+        registrar.CanSubmit(Submit(registrar, kUrmaNs1, At(0), kBlock)));
+    backend.range_ok = false;
+    EXPECT_EQ(registrar.Track(At(0), kBlock), NofWholePoolResult::kNotCuda);
+    for (auto result :
+         {NofWholePoolResult::kUnavailable, NofWholePoolResult::kDisabled,
+          NofWholePoolResult::kNotUrma, NofWholePoolResult::kFailed,
+          NofWholePoolResult::kClosing, NofWholePoolResult::kNotCuda}) {
+        EXPECT_FALSE(registrar.CanSubmit(result));
+    }
+    EXPECT_TRUE(registrar.CanSubmit(NofWholePoolResult::kRegistered));
     EXPECT_EQ(backend.register_calls.load(), 0);
 }
 
-TEST(NofWholePoolRegistrar, RegistrationFailureIsReportedAndRetried) {
+TEST(NofWholePoolRegistrar, RegistrationFailureIsStickyUntilNewOwner) {
     Backend backend;
     backend.register_ok = false;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
-                                    true, true);
-
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+                                    true, true, true);
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
               NofWholePoolResult::kFailed);
-    EXPECT_EQ(registrar.RegistrationCount(), 0u);
-
-    // A failed attempt is not cached as covered: the next I/O tries again.
     backend.register_ok = true;
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+    EXPECT_FALSE(
+        registrar.CanSubmit(Submit(registrar, kUrmaNs1, At(0), kBlock)));
+    EXPECT_EQ(backend.register_calls.load(), 1);
+    registrar.Untrack(At(0));
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
               NofWholePoolResult::kRegistered);
     EXPECT_EQ(backend.register_calls.load(), 2);
-    EXPECT_EQ(registrar.RegistrationCount(), 1u);
 }
 
-TEST(NofWholePoolRegistrar, AllocationSmallerThanBufferFails) {
-    Backend backend;
-    backend.alloc_size = kBlock / 2;
-    NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
-                                    true, true);
-
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
-              NofWholePoolResult::kFailed);
-    EXPECT_EQ(backend.register_calls.load(), 0);
-}
-
-TEST(NofWholePoolRegistrar, RejectsEmptyArguments) {
+TEST(NofWholePoolRegistrar, RejectsEmptyOutsideOrWrappedRanges) {
     Backend backend;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
-                                    true, true);
-
-    EXPECT_EQ(registrar.EnsureRegistered("", At(0), kBlock),
-              NofWholePoolResult::kFailed);
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, nullptr, kBlock),
-              NofWholePoolResult::kFailed);
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), 0),
-              NofWholePoolResult::kFailed);
+                                    true, true, true);
+    auto *last = reinterpret_cast<void *>(UINTPTR_MAX - 3);
+    EXPECT_EQ(registrar.Track(last, 8), NofWholePoolResult::kFailed);
+    EXPECT_EQ(registrar.Track(nullptr, 1), NofWholePoolResult::kFailed);
+    EXPECT_EQ(registrar.Track(At(0), 0), NofWholePoolResult::kFailed);
     EXPECT_EQ(backend.range_calls.load(), 0);
+    backend.alloc_size = SIZE_MAX;
+    EXPECT_EQ(registrar.Track(At(0), kBlock), NofWholePoolResult::kFailed);
+    backend.alloc_size = kBlock / 2;
+    EXPECT_EQ(registrar.Track(At(0), kBlock), NofWholePoolResult::kFailed);
+    backend.alloc_size = kAllocSize;
+    ASSERT_EQ(registrar.Track(At(kBlock), kBlock),
+              NofWholePoolResult::kRegistered);
+    EXPECT_EQ(registrar.Track(At(0), kAllocSize), NofWholePoolResult::kFailed);
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, last, 8),
+              NofWholePoolResult::kFailed);
+    EXPECT_EQ(Submit(registrar, "", At(kBlock), kBlock),
+              NofWholePoolResult::kFailed);
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(kBlock), kBlock + 1),
+              NofWholePoolResult::kUntracked);
     EXPECT_EQ(backend.register_calls.load(), 0);
 }
 
@@ -197,6 +221,8 @@ TEST(NofWholePoolRegistrar, ConcurrentCallersRegisterOnce) {
     Backend backend;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
                                     true, true);
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
 
     constexpr int kThreads = 8;
     constexpr int kCallsPerThread = 64;
@@ -210,9 +236,8 @@ TEST(NofWholePoolRegistrar, ConcurrentCallersRegisterOnce) {
                     (static_cast<size_t>(t) * kCallsPerThread +
                      static_cast<size_t>(i)) %
                     (kAllocSize / kBlock);
-                if (registrar.EnsureRegistered(
-                        kUrmaNs1, At(block_index * kBlock), kBlock) ==
-                    NofWholePoolResult::kRegistered) {
+                if (Submit(registrar, kUrmaNs1, At(block_index * kBlock),
+                           kBlock) == NofWholePoolResult::kRegistered) {
                     registered.fetch_add(1);
                 }
             }
@@ -222,16 +247,77 @@ TEST(NofWholePoolRegistrar, ConcurrentCallersRegisterOnce) {
 
     EXPECT_EQ(registered.load(), kThreads * kCallsPerThread);
     EXPECT_EQ(backend.register_calls.load(), 1);
-    EXPECT_EQ(registrar.RegistrationCount(), 1u);
+    EXPECT_EQ(backend.LiveTokens(), 1u);
 }
 
-TEST(NofWholePoolRegistrar, TokensStayAlive) {
+TEST(NofWholePoolRegistrar, LastOwnerDrainsTasksAndInvalidatesReusedAddress) {
     Backend backend;
     NofWholePoolRegistrar registrar(backend.RangeFn(), backend.RegisterFn(),
-                                    true, true);
-
-    EXPECT_EQ(registrar.EnsureRegistered(kUrmaNs1, At(0), kBlock),
+                                    true, true, true);
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
               NofWholePoolResult::kRegistered);
-    // The registrar owns the region until the process exits.
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
+    std::shared_ptr<void> lease;
+    ASSERT_EQ(registrar.Acquire(kUrmaNs1, At(kBlock), kBlock, lease),
+              NofWholePoolResult::kRegistered);
+    registrar.Untrack(At(0));
     EXPECT_EQ(backend.LiveTokens(), 1u);
+
+    auto drain =
+        std::async(std::launch::async, [&] { registrar.Untrack(At(0)); });
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (Submit(registrar, kUrmaNs1, At(0), kBlock) !=
+               NofWholePoolResult::kClosing &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
+              NofWholePoolResult::kClosing);
+    EXPECT_EQ(backend.LiveTokens(), 1u);
+    EXPECT_EQ(registrar.Track(At(0), kAllocSize), NofWholePoolResult::kFailed);
+    lease.reset();
+    drain.get();
+    EXPECT_EQ(backend.LiveTokens(), 0u);
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
+              NofWholePoolResult::kUntracked);
+    backend.range_ok = false;
+    EXPECT_EQ(registrar.Track(At(0), kAllocSize), NofWholePoolResult::kNotCuda);
+    backend.range_ok = true;
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
+    EXPECT_EQ(Submit(registrar, kUrmaNs1, At(0), kBlock),
+              NofWholePoolResult::kRegistered);
+    EXPECT_EQ(backend.register_calls.load(), 2);
+}
+
+TEST(NofWholePoolRegistrar, SlowRegistrationDoesNotBlockOtherEndpoint) {
+    Backend backend;
+    std::promise<void> inside, resume;
+    auto wait = resume.get_future().share();
+    NofWholePoolRegistrar registrar(
+        backend.RangeFn(),
+        [&](const std::string &endpoint, void *p, size_t n) {
+            if (endpoint == kUrmaNs1) {
+                inside.set_value();
+                wait.wait();
+            }
+            return backend.RegisterFn()(endpoint, p, n);
+        },
+        true, true, true);
+    ASSERT_EQ(registrar.Track(At(0), kAllocSize),
+              NofWholePoolResult::kRegistered);
+    auto slow = std::async(std::launch::async, [&] {
+        return Submit(registrar, kUrmaNs1, At(0), kBlock);
+    });
+    inside.get_future().wait();
+    auto fast = std::async(std::launch::async, [&] {
+        return Submit(registrar, kUrmaNs2, At(0), kBlock);
+    });
+    EXPECT_EQ(fast.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    resume.set_value();
+    EXPECT_EQ(slow.get(), NofWholePoolResult::kRegistered);
+    EXPECT_EQ(fast.get(), NofWholePoolResult::kRegistered);
 }

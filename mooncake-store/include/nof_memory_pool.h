@@ -1,22 +1,23 @@
-/**
- * nof_memory_pool.h — NoF whole-pool host memory registration.
- *
- * SPDK-free 头：不包含任何 SPDK 头，无 SPDK include 路径的目标可以安全
- * 包含。实现在 spdk_wrapper.cpp，仅于 USE_NOF_URMA 构建中编译——调用方
- * 必须用 #if defined(USE_NOF_URMA) 守卫，否则非 URMA 构建会产生未定义
- * 符号链接错误。
- *
- * 这里是 host 内存整池注册（spdk_nvme_urma_register_memory_for_qpair，
- * 单 lane 注册、region 按 urma_context 全 lane 共享、常驻不随 I/O 释放），
- * 与 GPU Direct / CUDA / dmabuf 无关；GDR 验收统计见 nof_gpu_direct_report.h。
- */
+// NoF pool registration for host and CUDA buffers. SPDK-free declarations
+// for USE_NOF_URMA callers. Keep regions alive through completion or abort.
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 
 namespace mooncake {
+
+// Strict KV runs never submit an uncovered buffer or use DMA-BUF/staging.
+inline bool NofWholePoolStrict() {
+    static const bool strict = [] {
+        const char* raw = std::getenv("MC_NOF_WHOLE_POOL_STRICT");
+        return raw && std::strcmp(raw, "1") == 0;
+    }();
+    return strict;
+}
 
 bool NofWholePoolRegistrationAvailable();
 // Caller must drain I/O, release this token, then unregister/free the buffer.
